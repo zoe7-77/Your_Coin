@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>YourCoin WASM Wallet</title>
+</head>
+<body>
+<h1>YourCoin WASM Wallet</h1>
+<p>Balance: <span id="balance">0</span></p>
+<input id="to" placeholder="to index">
+<input id="amt" placeholder="amount">
+<button id="send">Transfer</button>
+<pre id="log"></pre>
+<script type="module">
+import init, {wallet_pubkey, balance_of, transfer} from './pkg/your_coin.js';
+async function run() {
+    await init();
+    document.getElementById('balance').textContent = balance_of(0);
+    document.getElementById('send').onclick = () => {
+        const to = parseInt(document.getElementById('to').value || '0');
+        const amt = parseInt(document.getElementById('amt').value || '0');
+        const tx = transfer(to, amt);
+        document.getElementById('log').textContent = `TX bytes: ${tx}`;
+    };
+    console.log('Wallet pubkey', wallet_pubkey());
+}
+run();
+</script>
+</body>
+</html>

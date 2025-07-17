@@ -1,0 +1,14 @@
+initial_balances = [
+    ["000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", 60000000000000],
+    ["a622df1416322216cba0c6aa2d72b35b99a0ea3a993909a836ae67a2eac72e9ebcacf65cb9e8dd5cc0c1c5df48e77471", 25000000],
+    ["b3cae7b182916dfc1dd13cf501d3cbd13deaae737bd6ef0e2ffd06fcb0e7135cc8865387423a8ab610b272e8bfd2a969", 25000000]
+]
+
+metrics_port = 9100
+archive_boot_nodes = []
+max_known_addrs = 10000
+gossip_heartbeat_secs = 1
+gossip_mesh_n = 64
+gossip_mesh_n_low = 32
+gossip_mesh_n_high = 96
+

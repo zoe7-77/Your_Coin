@@ -1,0 +1,1031 @@
+use crate::error::{Result, YourCoinError};
+use ark_bls12_381::Bls12_381;
+use ark_ec::{pairing::Pairing, CurveGroup};
+use ark_ff::{One, PrimeField, Zero};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ark_poly::{
+    univariate::DensePolynomial, DenseUVPolynomial, EvaluationDomain, Evaluations,
+    GeneralEvaluationDomain,
+};
+use ark_poly_commit::kzg10::{
+    Commitment, Powers, Proof, Randomness, UniversalParams, VerifierKey, KZG10,
+};
+use ark_poly_commit::PCRandomness;
+use lru::LruCache;
+
+/// Archive node reward/punishment amount
+pub const ARCHIVE_REWARD: u64 = 100;
+/// Reward amount for voting participants during inflation payout
+pub const VOTING_REWARD: u64 = 1000;
+/// Fixed amount minted into the genesis pool each year
+pub const ANNUAL_INFLATION_AMOUNT: u64 = 2_000_000_000_000;
+
+/// 账本承诺参数（只需初始化一次/用全局定值即可）
+#[derive(Clone)]
+pub struct LedgerParams {
+    pub domain_size: usize,
+    pub kzg_ck: Powers<'static, Bls12_381>,
+    #[allow(dead_code)]
+    pub kzg_vk: VerifierKey<Bls12_381>,
+}
+
+impl LedgerParams {
+    pub fn load_from_file<P: AsRef<std::path::Path>>(path: P, expected_hash: &str) -> Result<Self> {
+        use ark_serialize::CanonicalDeserialize;
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = std::fs::File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let actual = Sha256::digest(&bytes);
+        let actual_hex = hex::encode(actual);
+        if !expected_hash.is_empty() && actual_hex != expected_hash {
+            return Err(YourCoinError::ConfigError(
+                "kzg params hash mismatch".into(),
+            ));
+        }
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let ck = Powers::<Bls12_381>::deserialize_uncompressed(&mut cursor)
+            .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        let vk = VerifierKey::<Bls12_381>::deserialize_uncompressed(&mut cursor)
+            .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        let domain_size = ck.powers_of_g.len() - 1;
+        // allow larger KZG parameter files. minimum domain size must be > 0
+        if domain_size == 0 {
+            return Err(YourCoinError::ConfigError(
+                "invalid kzg params domain size".into(),
+            ));
+        }
+        Ok(LedgerParams {
+            domain_size,
+            kzg_ck: ck,
+            kzg_vk: vk,
+        })
+    }
+}
+
+pub struct Ledger {
+    pub balances: Vec<u64>,                // 所有账户余额数组
+    pub stakes: Vec<u64>,                  // staking balances
+    pub nonces: Vec<AtomicU64>,            // 各账户nonce
+    pub commitment: Commitment<Bls12_381>, // 当前DVC根
+    pub poly: DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
+
+    /// Cached lagrange basis polynomials and their commitments
+    lagrange_cache: LruCache<
+        usize,
+        (
+            DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
+            Commitment<Bls12_381>,
+        ),
+    >,
+
+    pub last_active: Vec<u64>,
+    pub recycled: Vec<usize>,
+    pub last_checked: usize,
+    pub current_round: u64,
+
+    /// Number of state-changing ops since last supply check
+    ops_since_check: u64,
+
+    /// 当前总供应量，用于不变式校验
+    total_supply: u64,
+
+    /// Maximum supported KZG parameters loaded at startup
+    pub params: LedgerParams,
+    /// Current domain size used for commitments
+    pub domain_size: usize,
+    pub config: crate::config::Config,
+}
+
+impl Clone for Ledger {
+    fn clone(&self) -> Self {
+        Self {
+            balances: self.balances.clone(),
+            stakes: self.stakes.clone(),
+            nonces: self
+                .nonces
+                .iter()
+                .map(|n| AtomicU64::new(n.load(Ordering::Relaxed)))
+                .collect(),
+            commitment: self.commitment.clone(),
+            poly: self.poly.clone(),
+            lagrange_cache: LruCache::new(NonZeroUsize::new(1024).expect("cache size")),
+            total_supply: self.total_supply,
+            params: self.params.clone(),
+            domain_size: self.domain_size,
+            config: self.config.clone(),
+            last_active: self.last_active.clone(),
+            recycled: self.recycled.clone(),
+            last_checked: self.last_checked,
+            current_round: self.current_round,
+            ops_since_check: self.ops_since_check,
+        }
+    }
+}
+
+/// 单点更新证明（只需记录索引和差值）
+#[allow(dead_code)]
+pub struct UpdateProof {
+    pub idx: usize,
+    pub new_balance: u64,
+    pub witness: Proof<Bls12_381>,
+}
+
+fn kzg_open(
+    ck: &Powers<Bls12_381>,
+    poly: &DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
+    point: <Bls12_381 as Pairing>::ScalarField,
+    rand: &Randomness<
+        <Bls12_381 as Pairing>::ScalarField,
+        DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
+    >,
+) -> Result<Proof<Bls12_381>> {
+    use ark_ec::VariableBaseMSM;
+    use ark_ff::Zero;
+    use ark_poly::Polynomial;
+
+    let (witness_poly, hiding_witness_poly) =
+        KZG10::<Bls12_381, DensePolynomial<_>>::compute_witness_polynomial(poly, point, rand)
+            .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+
+    let mut num_leading_zeros = 0;
+    while num_leading_zeros < witness_poly.coeffs.len()
+        && witness_poly.coeffs[num_leading_zeros].is_zero()
+    {
+        num_leading_zeros += 1;
+    }
+    let coeffs: Vec<_> = witness_poly.coeffs[num_leading_zeros..]
+        .iter()
+        .map(|s| s.into_bigint())
+        .collect();
+    let mut w =
+        <Bls12_381 as Pairing>::G1::msm_bigint(&ck.powers_of_g[num_leading_zeros..], &coeffs);
+
+    let random_v = if let Some(hiding_poly) = hiding_witness_poly {
+        let blinding_p = &rand.blinding_polynomial;
+        let blinding_evaluation = blinding_p.evaluate(&point);
+        let random_coeffs: Vec<_> = hiding_poly
+            .coeffs()
+            .iter()
+            .map(|s| s.into_bigint())
+            .collect();
+        w += &<Bls12_381 as Pairing>::G1::msm_bigint(&ck.powers_of_gamma_g, &random_coeffs);
+        Some(blinding_evaluation)
+    } else {
+        None
+    };
+
+    Ok(Proof {
+        w: w.into_affine(),
+        random_v,
+    })
+}
+
+#[allow(dead_code)]
+fn kzg_trim(
+    pp: &UniversalParams<Bls12_381>,
+    mut supported_degree: usize,
+) -> Result<(Powers<'static, Bls12_381>, VerifierKey<Bls12_381>)> {
+    if supported_degree == 1 {
+        supported_degree += 1;
+    }
+    let powers_of_g: Vec<_> = pp.powers_of_g[..=supported_degree].to_vec();
+    let powers_of_gamma_g: Vec<_> = (0..=supported_degree)
+        .map(|i| pp.powers_of_gamma_g[&i])
+        .collect();
+
+    use std::borrow::Cow;
+    let powers = Powers {
+        powers_of_g: Cow::Owned(powers_of_g),
+        powers_of_gamma_g: Cow::Owned(powers_of_gamma_g),
+    };
+    let vk = VerifierKey {
+        g: pp.powers_of_g[0],
+        gamma_g: pp.powers_of_gamma_g[&0],
+        h: pp.h,
+        beta_h: pp.beta_h,
+        prepared_h: pp.prepared_h.clone(),
+        prepared_beta_h: pp.prepared_beta_h.clone(),
+    };
+    Ok((powers, vk))
+}
+
+impl Ledger {
+    /// Index of the special genesis pool account
+    pub const GENESIS_INDEX: usize = 0;
+
+    /// How often to recompute total supply for sanity check
+    const TOTAL_CHECK_INTERVAL: u64 = 1024;
+
+    /// 计算所有余额之和，检查溢出
+    fn calc_total_supply(balances: &[u64], stakes: &[u64]) -> Result<u64> {
+        let mut sum = 0u64;
+        for &b in balances.iter().chain(stakes.iter()) {
+            sum = sum.checked_add(b).ok_or(YourCoinError::Overflow)?;
+        }
+        Ok(sum)
+    }
+
+    /// 断言当前总量是否与期望一致
+    fn assert_total(&self, expected: u64) -> Result<()> {
+        let total = Self::calc_total_supply(&self.balances, &self.stakes)?;
+        if total != expected {
+            return Err(YourCoinError::Unknown("total supply mismatch".into()));
+        }
+        Ok(())
+    }
+
+    fn adjust_total(&mut self, old: u64, new: u64) -> Result<()> {
+        self.total_supply = self
+            .total_supply
+            .checked_sub(old)
+            .ok_or(YourCoinError::Overflow)?
+            .checked_add(new)
+            .ok_or(YourCoinError::Overflow)?;
+        Ok(())
+    }
+
+    fn increase_total(&mut self, amt: u64) -> Result<()> {
+        self.total_supply = self
+            .total_supply
+            .checked_add(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        Ok(())
+    }
+
+    fn maybe_assert_total(&mut self) -> Result<()> {
+        self.ops_since_check += 1;
+        if self.ops_since_check >= Self::TOTAL_CHECK_INTERVAL {
+            self.ops_since_check = 0;
+            self.assert_total(self.total_supply)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Return commitment key trimmed to the current domain size
+    fn ck_for_current_domain(&self) -> Powers<'static, Bls12_381> {
+        use std::borrow::Cow;
+        Powers {
+            powers_of_g: Cow::Owned(self.params.kzg_ck.powers_of_g[..=self.domain_size].to_vec()),
+            powers_of_gamma_g: Cow::Owned(
+                self.params.kzg_ck.powers_of_gamma_g[..=self.domain_size].to_vec(),
+            ),
+        }
+    }
+
+    /// Return the cached lagrange basis polynomial and commitment for index `idx`
+    fn lagrange_basis(
+        &mut self,
+        idx: usize,
+    ) -> Result<(
+        DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
+        Commitment<Bls12_381>,
+    )> {
+        if let Some(v) = self.lagrange_cache.get(&idx) {
+            return Ok(v.clone());
+        }
+        type F = <Bls12_381 as Pairing>::ScalarField;
+        let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
+        let mut evals = vec![F::zero(); self.domain_size];
+        if idx < evals.len() {
+            evals[idx] = F::one();
+        }
+        let poly = Evaluations::from_vec_and_domain(evals, domain).interpolate();
+        let ck = self.ck_for_current_domain();
+        use rand::rngs::OsRng;
+        let (commitment, _rand) =
+            KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &poly, None, Some(&mut OsRng))
+                .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        self.lagrange_cache
+            .put(idx, (poly.clone(), commitment.clone()));
+        Ok((poly, commitment))
+    }
+
+    fn update_commitment_for_idx(&mut self, idx: usize, old_balance: u64) -> Result<()> {
+        if self.balances.len() > self.domain_size {
+            self.refresh_params_and_commit()?;
+            return Ok(());
+        }
+        let new_balance = self.balances[idx];
+        let delta = balance_to_field(new_balance) - balance_to_field(old_balance);
+        if delta.is_zero() {
+            return Ok(());
+        }
+        let (lag_poly, lag_commit) = self.lagrange_basis(idx)?;
+        self.poly += (delta, &lag_poly);
+        self.commitment += (delta, &lag_commit);
+        Ok(())
+    }
+
+    fn ensure_idx(&self, _idx: usize) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn set_current_round(&mut self, round: u64) {
+        if round > self.current_round {
+            self.current_round = round;
+        }
+    }
+
+    /// Return the public key bytes of an account if known from the config
+    pub fn account_pubkey_bytes(&self, idx: usize) -> Option<Vec<u8>> {
+        let addr = self.config.initial_balances.get(idx)?.0.as_str();
+        hex::decode(addr).ok()
+    }
+
+    fn touch(&mut self, idx: usize) {
+        if idx >= self.last_active.len() {
+            self.last_active.resize(idx + 1, self.current_round);
+        }
+        self.last_active[idx] = self.current_round;
+    }
+
+    /// Lazily recycle at most `check_count` inactive accounts
+    pub fn lazy_recycle_accounts(&mut self, check_count: usize) -> Result<()> {
+        if self.balances.len() <= 1 {
+            return Ok(());
+        }
+        let rounds_per_year = 31_536_000 / self.config.block_time_secs;
+        let threshold = 50 * rounds_per_year;
+        let mut changed = false;
+        let total = self.balances.len();
+        for _ in 0..check_count.min(total - 1) {
+            self.last_checked = (self.last_checked + 1) % total;
+            let idx = self.last_checked;
+            if idx == Self::GENESIS_INDEX {
+                continue;
+            }
+            if self.current_round - self.last_active.get(idx).copied().unwrap_or(0) >= threshold {
+                let bal = self.balances[idx];
+                let stake = self.stakes.get(idx).copied().unwrap_or(0);
+                // Skip recycling if the account still has any staked or locked funds
+                if stake > 0 {
+                    continue;
+                }
+                if bal > 0 {
+                    self.balances[Self::GENESIS_INDEX] = self.balances[Self::GENESIS_INDEX]
+                        .checked_add(bal)
+                        .ok_or(YourCoinError::Overflow)?;
+                }
+                self.balances[idx] = 0;
+                if idx < self.stakes.len() {
+                    self.stakes[idx] = 0;
+                }
+                self.nonces[idx].store(0, Ordering::Relaxed);
+                self.touch(Self::GENESIS_INDEX);
+                self.touch(idx);
+                self.recycled.push(idx);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_params_and_commit()?;
+        }
+        self.maybe_assert_total()
+    }
+
+    /// Dynamically recycle a fraction of inactive accounts
+    pub fn lazy_recycle_accounts_dynamic(&mut self) -> Result<()> {
+        let pct = self.balances.len().max(1) / 100;
+        let n = pct.max(20).min(500);
+        self.lazy_recycle_accounts(n)
+    }
+
+    pub fn recycle_inactive_accounts(&mut self) -> Result<()> {
+        let total = self.balances.len();
+        self.lazy_recycle_accounts(total)
+    }
+    /// 新建账本（创世），用初始余额数组
+    pub fn new(balances: Vec<u64>, cfg: &crate::config::Config) -> Result<Self> {
+        Self::new_with_store(balances, None, cfg)
+    }
+
+    /// 新建账本，若提供存储则优先从存储加载余额
+    pub fn new_with_store(
+        balances: Vec<u64>,
+        store: Option<&crate::storage::Storage>,
+        cfg: &crate::config::Config,
+    ) -> Result<Self> {
+        let balances = if let Some(s) = store {
+            if let Some(bs) = s.load_balances()? {
+                bs
+            } else {
+                balances
+            }
+        } else {
+            balances
+        };
+        let nonces_from_store = if let Some(s) = store {
+            s.load_nonces()?
+        } else {
+            None
+        };
+        // 初始化参数
+        let n = balances.len().next_power_of_two().max(2); // KZG需要至少2个点
+        let params = LedgerParams::load_from_file(&cfg.kzg_params_path, &cfg.kzg_params_hash)?;
+        if n > params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
+
+        // 生成多项式
+        let mut padded = balances.clone();
+        padded.resize(n, 0);
+        let poly = balances_to_poly(&padded);
+        let ck = {
+            use std::borrow::Cow;
+            Powers {
+                powers_of_g: Cow::Borrowed(&params.kzg_ck.powers_of_g[..=n]),
+                powers_of_gamma_g: Cow::Borrowed(&params.kzg_ck.powers_of_gamma_g[..=n]),
+            }
+        };
+        use rand::rngs::OsRng;
+        let (commitment, _rand) =
+            KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &poly, None, Some(&mut OsRng))
+                .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+
+        let len = balances.len();
+        let stakes = vec![0u64; len];
+        let total_supply = Self::calc_total_supply(&balances, &stakes)?;
+        let nonces = if let Some(ns) = nonces_from_store {
+            ns.into_iter().map(|v| AtomicU64::new(v)).collect()
+        } else {
+            (0..len).map(|_| AtomicU64::new(0)).collect()
+        };
+        let last_active = vec![0u64; len];
+        let recycled = Vec::new();
+        Ok(Self {
+            balances,
+            stakes,
+            nonces,
+            commitment,
+            poly,
+            lagrange_cache: LruCache::new(NonZeroUsize::new(1024).expect("cache size")),
+            total_supply,
+            params,
+            domain_size: n,
+            config: cfg.clone(),
+            last_active,
+            recycled,
+            last_checked: 0,
+            current_round: 0,
+            ops_since_check: 0,
+        })
+    }
+
+    /// 生成账户余额“见证” (即该账户在当前承诺下的证明)
+    pub fn gen_witness(&self, idx: usize) -> Result<Proof<Bls12_381>> {
+        type F = <Bls12_381 as Pairing>::ScalarField;
+        let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
+        let point = domain.element(idx);
+        let ck = self.ck_for_current_domain();
+        let proof = kzg_open(&ck, &self.poly, point, &Randomness::empty())?;
+        Ok(proof)
+    }
+
+    /// 验证某账户余额见证
+    #[allow(dead_code)]
+    pub fn verify_witness(
+        &self,
+        idx: usize,
+        balance: u64,
+        proof: &Proof<Bls12_381>,
+    ) -> Result<bool> {
+        type F = <Bls12_381 as Pairing>::ScalarField;
+        let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
+        let point = domain.element(idx);
+        let res = KZG10::<Bls12_381, DensePolynomial<_>>::check(
+            &self.params.kzg_vk,
+            &self.commitment,
+            point,
+            balance_to_field(balance),
+            proof,
+        )
+        .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        Ok(res)
+    }
+
+    /// 更新某账户余额，并重新计算commitment
+    pub fn update_balance(&mut self, idx: usize, new_balance: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(idx)?;
+
+        let new_len = self.balances.len().max(idx + 1);
+        let new_domain = new_len.next_power_of_two().max(2);
+        if new_domain > self.params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
+
+        let old = if idx < self.balances.len() {
+            self.balances[idx]
+        } else {
+            0
+        };
+        if idx >= self.balances.len() {
+            self.balances.resize(idx + 1, 0);
+            self.stakes.resize(idx + 1, 0);
+            self.nonces.resize_with(idx + 1, || AtomicU64::new(0));
+            self.last_active.resize(idx + 1, self.current_round);
+        }
+        self.balances[idx] = new_balance;
+        self.adjust_total(old, new_balance)?;
+        self.touch(idx);
+        self.update_commitment_for_idx(idx, old)?;
+        self.maybe_assert_total()
+    }
+
+    /// Transfer coins from the genesis pool to an existing account
+    pub fn transfer_from_genesis(&mut self, to_idx: usize, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(to_idx)?;
+
+        let new_len = self.balances.len().max(to_idx + 1);
+        let new_domain = new_len.next_power_of_two().max(2);
+        if new_domain > self.params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
+
+        let old_genesis = self.balances[Self::GENESIS_INDEX];
+        let new_genesis = old_genesis
+            .checked_sub(amt)
+            .ok_or(YourCoinError::InsufficientBalance)?;
+
+        if to_idx >= self.balances.len() {
+            self.balances.resize(to_idx + 1, 0);
+            self.stakes.resize(to_idx + 1, 0);
+            self.nonces.resize_with(to_idx + 1, || AtomicU64::new(0));
+            self.last_active.resize(to_idx + 1, self.current_round);
+        }
+
+        let old_to = self.balances[to_idx];
+        let new_to = old_to.checked_add(amt).ok_or(YourCoinError::Overflow)?;
+
+        self.balances[Self::GENESIS_INDEX] = new_genesis;
+        self.balances[to_idx] = new_to;
+        self.touch(Self::GENESIS_INDEX);
+        self.touch(to_idx);
+
+        if self.balances.len() > self.domain_size {
+            self.refresh_params_and_commit()?;
+        } else {
+            self.update_commitment_for_idx(Self::GENESIS_INDEX, old_genesis)?;
+            self.update_commitment_for_idx(to_idx, old_to)?;
+        }
+        self.maybe_assert_total()
+    }
+
+    /// Create a new account funded from the genesis pool
+    pub fn create_account_from_genesis(&mut self, amt: u64) -> Result<usize> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        let idx = if let Some(i) = self.recycled.pop() {
+            i
+        } else {
+            self.balances.len()
+        };
+        self.ensure_idx(idx)?;
+        self.transfer_from_genesis(idx, amt)?;
+        if idx >= self.last_active.len() {
+            self.last_active.resize(idx + 1, self.current_round);
+        }
+        self.last_active[idx] = self.current_round;
+        Ok(idx)
+    }
+
+    /// Mint new coins into the genesis pool
+    pub fn credit_genesis(&mut self, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        let new_bal = self.balances[Self::GENESIS_INDEX]
+            .checked_add(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        let old = self.balances[Self::GENESIS_INDEX];
+        self.balances[Self::GENESIS_INDEX] = new_bal;
+        self.increase_total(amt)?;
+        self.touch(Self::GENESIS_INDEX);
+        self.update_commitment_for_idx(Self::GENESIS_INDEX, old)?;
+        self.maybe_assert_total()
+    }
+
+    /// Apply archive reward or penalty depending on success
+    pub fn apply_archive_result(&mut self, idx: usize, success: bool) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        if success {
+            if self.balances[Self::GENESIS_INDEX] >= ARCHIVE_REWARD {
+                self.transfer_from_genesis(idx, ARCHIVE_REWARD)?;
+            } else {
+                return Err(YourCoinError::InsufficientBalance);
+            }
+        } else if self.balances.get(idx).copied().unwrap_or(0) >= ARCHIVE_REWARD {
+            self.transfer(idx, Self::GENESIS_INDEX, ARCHIVE_REWARD)?;
+        } else {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        Ok(())
+    }
+
+    /// Return total supply across all accounts
+    pub fn total_supply(&self) -> u64 {
+        self.total_supply
+    }
+
+    /// Apply inflation by minting (numerator/denominator)% of total supply
+    pub fn apply_inflation(&mut self, num: u64, denom: u64) -> Result<u64> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        if denom == 0 {
+            return Err(YourCoinError::InvalidTx(
+                "denominator cannot be zero".into(),
+            ));
+        }
+
+        let total = self.total_supply;
+        let product = total.checked_mul(num).ok_or(YourCoinError::Overflow)?;
+        let amt = product / denom;
+        self.credit_genesis(amt)?;
+        Ok(amt)
+    }
+
+    /// Mint a fixed amount into the genesis pool each year and immediately
+    /// distribute voting rewards to the given recipients.
+    pub fn apply_annual_inflation(&mut self, recipients: &[usize]) -> Result<(u64, usize)> {
+        let minted = ANNUAL_INFLATION_AMOUNT;
+        self.credit_genesis(minted)?;
+        let distributed = self.distribute_voting_rewards(recipients)?;
+        Ok((minted, distributed))
+    }
+
+    /// Distribute `VOTING_REWARD` from genesis to each recipient
+    pub fn distribute_voting_rewards(&mut self, recipients: &[usize]) -> Result<usize> {
+        let mut count = 0;
+        for &idx in recipients {
+            if self.balances[Self::GENESIS_INDEX] < VOTING_REWARD {
+                break;
+            }
+            self.transfer_from_genesis(idx, VOTING_REWARD)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Move balance into staking balance
+    pub fn stake(&mut self, idx: usize, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(idx)?;
+        if self.balances.get(idx).copied().unwrap_or(0) < amt {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        self.balances[idx] -= amt;
+        if idx >= self.stakes.len() {
+            self.stakes.resize(idx + 1, 0);
+        }
+        if let Some(new) = self.stakes[idx].checked_add(amt) {
+            self.stakes[idx] = new;
+        } else {
+            self.balances[idx] += amt;
+            return Err(YourCoinError::Overflow);
+        }
+        self.touch(idx);
+        let old = self.balances[idx] + amt;
+        self.update_commitment_for_idx(idx, old)?;
+        self.maybe_assert_total()
+    }
+
+    /// Move stake back to spendable balance
+    pub fn unstake(&mut self, idx: usize, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(idx)?;
+        if self.stakes.get(idx).copied().unwrap_or(0) < amt {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        self.stakes[idx] -= amt;
+        self.balances[idx] = self.balances[idx]
+            .checked_add(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        self.touch(idx);
+        let old = self.balances[idx] - amt;
+        self.update_commitment_for_idx(idx, old)?;
+        self.maybe_assert_total()
+    }
+
+    /// Slash stake due to misbehavior, funds moved to genesis
+    pub fn slash(&mut self, idx: usize, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(idx)?;
+        if self.stakes.get(idx).copied().unwrap_or(0) < amt {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        self.stakes[idx] -= amt;
+        let old_genesis = self.balances[Self::GENESIS_INDEX];
+        self.balances[Self::GENESIS_INDEX] = old_genesis
+            .checked_add(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        self.touch(idx);
+        self.touch(Self::GENESIS_INDEX);
+        self.update_commitment_for_idx(Self::GENESIS_INDEX, old_genesis)?;
+        self.maybe_assert_total()
+    }
+
+    /// 更新余额并返回更新证明
+    #[allow(dead_code)]
+    pub fn update_with_proof(&mut self, idx: usize, new_balance: u64) -> Result<UpdateProof> {
+        self.update_balance(idx, new_balance)?;
+        let witness = self.gen_witness(idx)?;
+        Ok(UpdateProof {
+            idx,
+            new_balance,
+            witness,
+        })
+    }
+
+    /// 校验更新证明
+    #[allow(dead_code)]
+    pub fn verify_update_proof(
+        new_commit: &Commitment<Bls12_381>,
+        proof: &UpdateProof,
+        params: &LedgerParams,
+    ) -> bool {
+        type F = <Bls12_381 as Pairing>::ScalarField;
+        let domain = GeneralEvaluationDomain::<F>::new(params.domain_size).expect("invalid domain");
+        let point = domain.element(proof.idx);
+        if let Ok(true) = KZG10::<Bls12_381, DensePolynomial<_>>::check(
+            &params.kzg_vk,
+            new_commit,
+            point,
+            balance_to_field(proof.new_balance),
+            &proof.witness,
+        ) {
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 刷新某账户的见证（重新生成）
+    #[allow(dead_code)]
+    pub fn refresh_witness(&self, idx: usize) -> Result<Proof<Bls12_381>> {
+        type F = <Bls12_381 as Pairing>::ScalarField;
+        let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
+        let point = domain.element(idx);
+        let ck = self.ck_for_current_domain();
+        kzg_open(&ck, &self.poly, point, &Randomness::empty()).map_err(Into::into)
+    }
+
+    /// 多账户批量更新（如转账），idxs = [a, b]，news = [new_a, new_b]
+    #[allow(dead_code)]
+    pub fn batch_update(&mut self, idxs: &[usize], news: &[u64]) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+
+        let max_idx = idxs.iter().copied().max().unwrap_or(0);
+        let new_len = self.balances.len().max(max_idx + 1);
+        let new_domain = new_len.next_power_of_two().max(2);
+        if new_domain > self.params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
+
+        for (&i, &b) in idxs.iter().zip(news.iter()) {
+            self.ensure_idx(i)?;
+            if i >= self.balances.len() {
+                self.balances.resize(i + 1, 0);
+                self.stakes.resize(i + 1, 0);
+                self.nonces.resize_with(i + 1, || AtomicU64::new(0));
+                self.last_active.resize(i + 1, self.current_round);
+            }
+            let old = self.balances.get(i).copied().unwrap_or(0);
+            self.balances[i] = b;
+            self.adjust_total(old, b)?;
+            self.touch(i);
+            self.update_commitment_for_idx(i, old)?;
+        }
+        self.maybe_assert_total()
+    }
+
+    /// 账户间转账
+    pub fn transfer(&mut self, from: usize, to: usize, amt: u64) -> Result<()> {
+        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.ensure_idx(from)?;
+        self.ensure_idx(to)?;
+        if self.balances.get(from).copied().unwrap_or(0) < amt {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        if from == to || amt == 0 {
+            return Ok(());
+        }
+
+        let new_len = self.balances.len().max(to + 1);
+        let new_domain = new_len.next_power_of_two().max(2);
+        if new_domain > self.params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
+
+        let new_from = self.balances[from]
+            .checked_sub(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        if to >= self.balances.len() {
+            self.balances.resize(to + 1, 0);
+            self.stakes.resize(to + 1, 0);
+            self.nonces.resize_with(to + 1, || AtomicU64::new(0));
+            self.last_active.resize(to + 1, self.current_round);
+        }
+        let new_to = self.balances[to]
+            .checked_add(amt)
+            .ok_or(YourCoinError::Overflow)?;
+        let old_from = self.balances[from];
+        let old_to = self.balances[to];
+        self.balances[from] = new_from;
+        self.balances[to] = new_to;
+        self.touch(from);
+        self.touch(to);
+        self.update_commitment_for_idx(from, old_from)?;
+        self.update_commitment_for_idx(to, old_to)?;
+        self.maybe_assert_total()
+    }
+
+    fn refresh_params_and_commit(&mut self) -> Result<()> {
+        if self.balances.len() > self.domain_size {
+            let new_domain = self.balances.len().next_power_of_two().max(2);
+            if new_domain > self.params.domain_size {
+                return Err(YourCoinError::ConfigError("kzg params too small".into()));
+            }
+            self.domain_size = new_domain;
+        }
+
+        let mut padded = self.balances.clone();
+        padded.resize(self.domain_size, 0);
+        self.poly = balances_to_poly(&padded);
+        let ck = self.ck_for_current_domain();
+        use rand::rngs::OsRng;
+        let (commitment, _rand) =
+            KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &self.poly, None, Some(&mut OsRng))
+                .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        self.commitment = commitment;
+        self.lagrange_cache.clear();
+        Ok(())
+    }
+}
+
+/// 把余额数组转为多项式（KZG要求用底层字段元素）
+fn balances_to_poly(balances: &[u64]) -> DensePolynomial<<Bls12_381 as Pairing>::ScalarField> {
+    type F = <Bls12_381 as Pairing>::ScalarField;
+    let domain = GeneralEvaluationDomain::<F>::new(balances.len()).expect("invalid domain size");
+    let evals: Vec<F> = balances.iter().map(|&v| balance_to_field(v)).collect();
+    Evaluations::from_vec_and_domain(evals, domain).interpolate()
+}
+/// u64 -> 字段元素
+fn balance_to_field(v: u64) -> <Bls12_381 as Pairing>::ScalarField {
+    <Bls12_381 as Pairing>::ScalarField::from(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_poly::univariate::DensePolynomial;
+    use ark_poly_commit::kzg10::{Powers, VerifierKey, KZG10};
+    use ark_serialize::CanonicalSerialize;
+    use rand::thread_rng;
+    use std::borrow::Cow;
+    use tempfile::NamedTempFile;
+
+    fn gen_temp_config() -> (crate::config::Config, NamedTempFile) {
+        // Generate minimal KZG params and write to temp file
+        let mut tmp = NamedTempFile::new().unwrap();
+        let rng = &mut thread_rng();
+        let degree: usize = 8;
+        let pp = KZG10::<Bls12_381, DensePolynomial<_>>::setup(degree, false, rng).unwrap();
+        let powers_of_g = pp.powers_of_g[..=degree].to_vec();
+        let powers_of_gamma_g = (0..=degree).map(|i| pp.powers_of_gamma_g[&i]).collect();
+        let powers: Powers<Bls12_381> = Powers {
+            powers_of_g: Cow::Owned(powers_of_g),
+            powers_of_gamma_g: Cow::Owned(powers_of_gamma_g),
+        };
+        let vk: VerifierKey<Bls12_381> = VerifierKey {
+            g: pp.powers_of_g[0],
+            gamma_g: pp.powers_of_gamma_g[&0],
+            h: pp.h,
+            beta_h: pp.beta_h,
+            prepared_h: pp.prepared_h.clone(),
+            prepared_beta_h: pp.prepared_beta_h.clone(),
+        };
+        powers.serialize_uncompressed(&mut tmp).unwrap();
+        vk.serialize_uncompressed(&mut tmp).unwrap();
+
+        let mut cfg = crate::config::Config::default();
+        cfg.kzg_params_path = tmp.path().to_string_lossy().into();
+        cfg.kzg_params_hash = String::new();
+        (cfg, tmp)
+    }
+
+    #[test]
+    fn test_ledger_basic() {
+        // 3个账户：10, 20, 0
+        let balances = vec![10u64, 20, 0];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        // 生成0号账户见证，验证通过
+        let proof0 = ledger.gen_witness(0).unwrap();
+        assert!(ledger.verify_witness(0, 10, &proof0).unwrap());
+
+        // 从账户0转10到账户1，使其余额变为30
+        ledger.transfer(0, 1, 10).unwrap();
+        let proof1 = ledger.gen_witness(1).unwrap();
+        assert!(ledger.verify_witness(1, 30, &proof1).unwrap());
+    }
+
+    #[test]
+    fn test_ledger_batch_update() {
+        let balances = vec![10u64, 20, 0];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        ledger.credit_genesis(20).unwrap();
+        ledger.batch_update(&[0, 2], &[5, 25]).unwrap();
+        assert_eq!(ledger.balances, vec![5, 20, 25]);
+        let proof2 = ledger.gen_witness(2).unwrap();
+        assert!(ledger.verify_witness(2, 25, &proof2).unwrap());
+    }
+
+    #[test]
+    fn test_update_proof_and_refresh() {
+        let balances = vec![10u64, 20, 0];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        let _old_commit = ledger.commitment.clone();
+        ledger.transfer(0, 1, 10).unwrap();
+        let proof = ledger.update_with_proof(1, 30).unwrap();
+        let new_commit = ledger.commitment.clone();
+        let params = LedgerParams {
+            domain_size: ledger.domain_size,
+            kzg_ck: ledger.ck_for_current_domain(),
+            kzg_vk: ledger.params.kzg_vk.clone(),
+        };
+        assert!(Ledger::verify_update_proof(&new_commit, &proof, &params));
+        let w = ledger.refresh_witness(1).unwrap();
+        assert!(ledger.verify_witness(1, 30, &w).unwrap());
+    }
+
+    #[test]
+    fn test_resize_on_update() {
+        let balances = vec![1u64, 2];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        assert_eq!(ledger.domain_size, 2);
+        ledger.credit_genesis(10).unwrap();
+        ledger.transfer_from_genesis(5, 10).unwrap();
+        assert_eq!(ledger.balances.len(), 6);
+        assert_eq!(ledger.domain_size, 8);
+        let w = ledger.gen_witness(5).unwrap();
+        assert!(ledger.verify_witness(5, 10, &w).unwrap());
+    }
+
+    #[test]
+    fn test_resize_on_batch_update() {
+        let balances = vec![5u64, 0];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        ledger.credit_genesis(110).unwrap();
+        ledger.batch_update(&[0, 2, 4], &[5, 50, 60]).unwrap();
+        assert_eq!(ledger.balances.len(), 5);
+        assert_eq!(ledger.domain_size, 8);
+        let w = ledger.gen_witness(4).unwrap();
+        assert!(ledger.verify_witness(4, 60, &w).unwrap());
+    }
+
+    #[test]
+    fn test_recycle_accounts() {
+        let balances = vec![100u64, 0];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        let threshold = 50 * (31_536_000 / cfg.block_time_secs);
+        ledger.set_current_round(threshold + 1);
+        ledger.lazy_recycle_accounts(10).unwrap();
+        assert_eq!(ledger.recycled.len(), 1);
+        assert_eq!(ledger.balances[Ledger::GENESIS_INDEX], 100);
+        let idx = ledger.create_account_from_genesis(10).unwrap();
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn test_recycle_accounts_skip_staked() {
+        let balances = vec![0u64, 100];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        ledger.stake(1, 100).unwrap();
+        let threshold = 50 * (31_536_000 / cfg.block_time_secs);
+        ledger.set_current_round(threshold + 1);
+        ledger.lazy_recycle_accounts(10).unwrap();
+        assert_eq!(ledger.recycled.len(), 0);
+        assert_eq!(ledger.stakes[1], 100);
+        assert_eq!(ledger.balances[Ledger::GENESIS_INDEX], 0);
+    }
+
+    #[test]
+    fn test_domain_limit_error() {
+        let balances = vec![0u64; 8];
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(balances, &cfg).unwrap();
+        ledger.credit_genesis(10).unwrap();
+        let res = ledger.transfer_from_genesis(8, 1);
+        assert!(matches!(res, Err(YourCoinError::ConfigError(_))));
+        assert_eq!(ledger.balances.len(), 8);
+        assert_eq!(ledger.domain_size, 8);
+    }
+}

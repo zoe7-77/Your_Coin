@@ -1,0 +1,65 @@
+[package]
+name = "your_coin"
+version = "0.1.0"
+edition = "2021"
+authors = ["FY <@fnszdh@gmail.com>"]
+description = "your_coin"
+autobins = false
+
+[lib]
+name = "your_coin"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "your_coin_bin"
+path = "src/main.rs"
+
+[dependencies]
+ark-ff = "0.4"
+ark-poly = "0.4"
+ark-poly-commit = "0.4"
+ark-bls12-381 = "0.4"
+ark-ec = "0.4"
+blst = "0.3"
+libp2p = { version = "0.54.1", features = ["macros", "mdns", "tcp", "noise", "yamux", "request-response", "tokio", "gossipsub", "kad"] }
+sled = "0.34"         # 已是最新版
+async-trait = "0.1"   # 已是最新版
+futures = "0.3"       # 已是最新版
+tokio = { version = "1", features = ["full"] } # 已是最新版
+serde = { version = "1.0", features = ["derive"] } # 已是最新版
+serde_json = "1.0"    # 已是最新版
+bincode = "1.3"       # 已是最新版
+prometheus = "0.13"
+hyper = { version = "0.14", features = ["full"] }
+rand = "0.8"
+hex = "0.4"
+blake2 = "0.10"
+vrf = "0.2.5"
+thiserror = "2.0.11"     # 已是最新版
+anyhow = "1.0"        # 已是最新版
+toml = "0.8"
+lru = "0.12"
+log = "0.4"           # 已是最新版
+env_logger = "0.11"
+wasm-bindgen = "0.2"  # 已是最新版
+js-sys = "0.3"        # 已是最新版
+wasm-bindgen-futures = "0.4" # 已是最新版
+lazy_static = "1.4"
+http = "0.2"
+ark-serialize = "0.4"
+eframe = "0.27"
+sha2 = "0.10"
+argon2 = "0.5"
+chacha20poly1305 = { version = "0.10", features = ["rand_core"] }
+zeroize = "1.8"
+subtle = "2"
+num_cpus = "1"
+
+[dev-dependencies]
+tempfile = "3"
+quickcheck = "1"
+loom = "0.5"
+criterion = "0.5"
+
+

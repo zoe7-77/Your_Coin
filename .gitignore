@@ -1,0 +1,17 @@
+# Ignore build output directory
+/target/
+/build/
+/dist/
+
+# Ignore temporary files
+*.tmp
+*.log
+*.swp
+*~
+.DS_Store
+
+
+# Runtime data
+/data/db
+/data/conf
+/data/snap.*

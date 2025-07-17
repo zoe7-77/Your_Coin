@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: yourcoin-node
+spec:
+  selector:
+    app: yourcoin-node
+  ports:
+  - name: p2p
+    port: 31001
+    targetPort: 31001
+  - name: metrics
+    port: 9100
+    targetPort: 9100
