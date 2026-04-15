@@ -1,5 +1,4 @@
 use ark_serialize::CanonicalSerialize;
-use hex;
 use libp2p::kad::RecordKey;
 use libp2p::multiaddr::Multiaddr;
 use log::{error, info, warn};

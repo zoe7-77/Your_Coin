@@ -63,6 +63,7 @@ pub enum DhtCommand {
 
 const PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PENDING: usize = 1024;
+type PendingGetSender = oneshot::Sender<Result<Vec<u8>>>;
 
 /// A lightweight Kademlia-based storage running in the same process.
 /// It spawns an event loop to handle put/get requests via channels.
@@ -70,7 +71,7 @@ pub struct SimpleArchive {
     swarm: Swarm<Kademlia<MemoryStore>>,
     cmd_rx: mpsc::UnboundedReceiver<DhtCommand>,
     pending_put: HashMap<QueryId, (Instant, oneshot::Sender<Result<()>>)>,
-    pending_get: HashMap<QueryId, (Instant, oneshot::Sender<Result<Vec<u8>>>)>,
+    pending_get: HashMap<QueryId, (Instant, PendingGetSender)>,
 }
 
 impl SimpleArchive {

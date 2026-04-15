@@ -1,6 +1,6 @@
 use crate::bls::{BlsAggSignature, BlsKeypair, BlsSignature};
-use blst::min_pk::PublicKey;
 use crate::vrf::{check_lottery, prove, VrfKeypair, VrfProof};
+use blst::min_pk::PublicKey;
 use serde::{Deserialize, Serialize};
 
 /// Upper bound for aggregated signers per block
@@ -36,7 +36,9 @@ pub fn elect_proposer(
 ) -> Option<(usize, VrfProof)> {
     let msg = round.to_le_bytes();
     for (i, kp) in keys.iter().enumerate() {
-        if stakes.get(i).copied().unwrap_or(0) == 0 { continue; }
+        if stakes.get(i).copied().unwrap_or(0) == 0 {
+            continue;
+        }
         if let Ok(pf) = prove(kp, &msg) {
             if check_lottery(&pf.output, threshold) {
                 return Some((i, pf));

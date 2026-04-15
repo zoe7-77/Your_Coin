@@ -94,7 +94,7 @@ pub async fn run_single_node(
         let rounds_per_year = 31_536_000 / block_time.max(1);
         tokio::select! {
             ev = node.swarm.next() => {
-                if let Some(_) = ev {
+                if ev.is_some() {
                     // ignore events, connections logged inside p2p module
                 }
             }
@@ -221,6 +221,7 @@ pub async fn run_single_node(
 
 /// 多节点VRF+BLS共识的简化实现。节点通过广播VRF结果选出每轮出块者，
 /// 其它节点对区块头签名并返回，由提议者聚合后再广播。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_multi_node(
     listen_port: u16,
     peers: Vec<Multiaddr>,
@@ -308,12 +309,17 @@ pub async fn run_multi_node(
             tokio::select! {
                 _ = &mut wait => break,
                 ev = node.swarm.next() => {
-                    if let Some(SwarmEvent::Behaviour(P2PEvent::RequestResponse(request_response::Event::Message { peer: _, message }))) = ev {
-                        if let request_response::Message::Request { request, .. } = message {
-                            if let P2PMessage::VrfProof(data) = request {
-                                if let Ok((idx, r, proof)) = bincode::deserialize::<(u64,u64,Vec<u8>)>(&data) {
-                                    if r == round { proofs.push((idx as usize, proof)); }
-                                }
+                    if let Some(SwarmEvent::Behaviour(P2PEvent::RequestResponse(request_response::Event::Message {
+                        peer: _,
+                        message: request_response::Message::Request {
+                            request: P2PMessage::VrfProof(data),
+                            ..
+                        },
+                    }))) = ev
+                    {
+                        if let Ok((idx, r, proof)) = bincode::deserialize::<(u64, u64, Vec<u8>)>(&data) {
+                            if r == round {
+                                proofs.push((idx as usize, proof));
                             }
                         }
                     }
@@ -394,22 +400,22 @@ pub async fn run_multi_node(
             tokio::select! {
                 _ = &mut wait => break,
                 ev = node.swarm.next() => {
-                    if let Some(SwarmEvent::Behaviour(P2PEvent::RequestResponse(request_response::Event::Message { peer: _, message }))) = ev {
-                        if let request_response::Message::Request { request, .. } = message {
-                            match request {
-                                P2PMessage::AggSig(data) => {
-                                    if let Ok((r, idx, sig_bytes)) = bincode::deserialize::<(u64,u64,Vec<u8>)>(&data) {
-                                        if r == round && (idx as usize) < total_nodes {
-                                            if let Some(sig) = crate::bls::BlsSignature::from_bytes(&sig_bytes) {
-                                                let pk = &all_pks[idx as usize];
-                                                if sig.verify(pk, &bytes, crate::bls::DST_BLOCK_SIG) {
-                                                    sigs.push((idx as usize, sig));
-                                                }
-                                            }
-                                        }
+                    if let Some(SwarmEvent::Behaviour(P2PEvent::RequestResponse(request_response::Event::Message {
+                        peer: _,
+                        message: request_response::Message::Request {
+                            request: P2PMessage::AggSig(data),
+                            ..
+                        },
+                    }))) = ev
+                    {
+                        if let Ok((r, idx, sig_bytes)) = bincode::deserialize::<(u64, u64, Vec<u8>)>(&data) {
+                            if r == round && (idx as usize) < total_nodes {
+                                if let Some(sig) = crate::bls::BlsSignature::from_bytes(&sig_bytes) {
+                                    let pk = &all_pks[idx as usize];
+                                    if sig.verify(pk, &bytes, crate::bls::DST_BLOCK_SIG) {
+                                        sigs.push((idx as usize, sig));
                                     }
                                 }
-                                _ => {}
                             }
                         }
                     }

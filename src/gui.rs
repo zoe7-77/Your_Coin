@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, RwLock};
 use zeroize::Zeroize;
 
+use crate::bls::SECRET_KEY_LEN;
 use crate::error::{Result, YourCoinError};
 use crate::utils::thousands_sep;
 use crate::{BlsKeypair, Config, Ledger, Tx, Witness, WitnessCache};
-use crate::bls::SECRET_KEY_LEN;
 
 #[derive(Copy, Clone)]
 enum Lang {
@@ -103,7 +103,8 @@ impl KeySetup {
                     match BlsKeypair::generate() {
                         Ok(kp) => {
                             self.input = hex::encode(kp.secret_bytes());
-                            self.status = UiStatus::Info("Generated new key, please save it".into());
+                            self.status =
+                                UiStatus::Info("Generated new key, please save it".into());
                         }
                         Err(e) => {
                             self.status = UiStatus::Error(format!("gen failed: {e}"));
@@ -466,7 +467,7 @@ impl eframe::App for WalletApp {
 // --- wrapper ---
 enum GuiState {
     Key(KeySetup),
-    Wallet(WalletApp),
+    Wallet(Box<WalletApp>),
 }
 
 struct GuiMain {
@@ -474,7 +475,7 @@ struct GuiMain {
     ledger: Arc<RwLock<Ledger>>,
     tx_pool: Arc<Mutex<VecDeque<Tx>>>,
     config: Arc<Config>,
-    key_sender: Option<oneshot::Sender<BlsKeypair>>, 
+    key_sender: Option<oneshot::Sender<BlsKeypair>>,
 }
 
 impl GuiMain {
@@ -503,12 +504,12 @@ impl eframe::App for GuiMain {
                     if let Some(sender) = self.key_sender.take() {
                         let _ = sender.send(kp.clone());
                     }
-                    self.state = GuiState::Wallet(WalletApp::new(
+                    self.state = GuiState::Wallet(Box::new(WalletApp::new(
                         self.ledger.clone(),
                         self.tx_pool.clone(),
                         kp,
                         self.config.clone(),
-                    ));
+                    )));
                 }
             }
             GuiState::Wallet(app) => app.update(ctx, frame),

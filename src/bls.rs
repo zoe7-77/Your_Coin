@@ -2,8 +2,8 @@
 
 use crate::error::YourCoinError;
 use blst::min_pk::{AggregateSignature, PublicKey, SecretKey, Signature};
-use rand::{thread_rng, RngCore};
 use log;
+use rand::{thread_rng, RngCore};
 use std::{
     fmt, fs,
     io::{self, Read},
@@ -253,8 +253,7 @@ impl fmt::Debug for BlsKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "BlsKeypair {{ secret: {}, public: {} }}",
-            "REDACTED",
+            "BlsKeypair {{ secret: REDACTED, public: {} }}",
             hex::encode(self.public_bytes())
         )
     }

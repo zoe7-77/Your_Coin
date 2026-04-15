@@ -2,7 +2,7 @@ use your_coin::{ledger::Ledger, Config};
 
 #[test]
 fn test_current_round_not_decrease() {
-    let mut cfg = Config::default();
+    let cfg = Config::default();
     let mut ledger = Ledger::new(vec![100, 0], &cfg).unwrap();
     ledger.set_current_round(10);
     ledger.last_active.resize(2, 0);

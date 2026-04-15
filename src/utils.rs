@@ -68,20 +68,16 @@ pub fn getenv(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
-
-
 /// Format a number with `,` as the thousands separator.
 pub fn thousands_sep(num: i64) -> String {
     let sign = if num < 0 { "-" } else { "" };
     let s = num.abs().to_string();
     let mut result = String::new();
-    let mut count = 0;
-    for ch in s.chars().rev() {
+    for (count, ch) in s.chars().rev().enumerate() {
         if count != 0 && count % 3 == 0 {
             result.push(',');
         }
         result.push(ch);
-        count += 1;
     }
     let body: String = result.chars().rev().collect();
     format!("{}{}", sign, body)

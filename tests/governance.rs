@@ -1,13 +1,19 @@
-use your_coin::{tx::{Tx, GovProposal}, bls::BlsKeypair, Ledger, Config, apply_transactions};
 use ark_bls12_381::Bls12_381;
-use ark_poly_commit::kzg10::{KZG10, Powers, VerifierKey};
 use ark_poly::univariate::DensePolynomial;
+use ark_poly_commit::kzg10::{Powers, VerifierKey, KZG10};
 use ark_serialize::CanonicalSerialize;
 use rand::thread_rng;
 use std::borrow::Cow;
-use tempfile::NamedTempFile;
 use std::collections::HashMap;
+use tempfile::NamedTempFile;
+use your_coin::{
+    apply_transactions,
+    bls::BlsKeypair,
+    tx::{GovProposal, Tx},
+    Config, Ledger,
+};
 
+#[allow(clippy::field_reassign_with_default)]
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
     let rng = &mut thread_rng();
@@ -42,7 +48,7 @@ fn test_governance_updates_config() {
     let kp = BlsKeypair::generate().expect("test");
     let cmd = "set_min_fee 10".to_string();
     let tx1 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
-    let tx2 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
+    let _tx2 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
     let mut votes = HashMap::new();
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert_eq!(ledger.config.min_fee, 10);
@@ -57,13 +63,13 @@ fn test_governance_vrf_params() {
 
     let cmd1 = "set_vrf_threshold 0.25".to_string();
     let tx1 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
-    let tx2 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
+    let _tx2 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert!((ledger.config.vrf_threshold - 0.25).abs() < f64::EPSILON);
 
     let cmd2 = "set_vrf_win_limit 5".to_string();
     let t3 = Tx::Gov(GovProposal::new(0, cmd2.clone(), &kp));
-    let t4 = Tx::Gov(GovProposal::new(0, cmd2.clone(), &kp));
+    let _t4 = Tx::Gov(GovProposal::new(0, cmd2.clone(), &kp));
     apply_transactions(&mut ledger, &[t3], 0, &mut votes);
     assert_eq!(ledger.config.vrf_win_limit, 5);
 }

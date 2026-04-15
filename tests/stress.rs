@@ -1,15 +1,26 @@
-use your_coin::p2p::{P2PNode, P2PMessage, GossipParams};
 use libp2p::multiaddr::Multiaddr;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
+use your_coin::p2p::{GossipParams, P2PMessage, P2PNode};
 
-async fn run_node(mut node: P2PNode, rx: mpsc::UnboundedReceiver<P2PMessage>, counter: Arc<AtomicUsize>) {
-    node.run_loop(move |msg, _| {
-        if matches!(msg, P2PMessage::Ping) {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-    }, Some(rx)).await;
+async fn run_node(
+    mut node: P2PNode,
+    rx: mpsc::UnboundedReceiver<P2PMessage>,
+    counter: Arc<AtomicUsize>,
+) {
+    node.run_loop(
+        move |msg, _| {
+            if matches!(msg, P2PMessage::Ping) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+        Some(rx),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -35,10 +46,16 @@ async fn stress_gossip() {
     }
     sleep(Duration::from_secs(1)).await;
     for _ in 0..20 {
-        for tx in &senders { let _ = tx.send(P2PMessage::Ping); }
+        for tx in &senders {
+            let _ = tx.send(P2PMessage::Ping);
+        }
     }
     sleep(Duration::from_secs(3)).await;
     assert!(counter.load(Ordering::SeqCst) >= 40);
-    for tx in senders { drop(tx); }
-    for h in handles { h.abort(); }
+    for tx in senders {
+        drop(tx);
+    }
+    for h in handles {
+        h.abort();
+    }
 }
