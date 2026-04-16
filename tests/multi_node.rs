@@ -1,15 +1,26 @@
-use your_coin::p2p::{P2PNode, P2PMessage, GossipParams};
 use libp2p::multiaddr::Multiaddr;
-use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
+use your_coin::p2p::{GossipParams, P2PMessage, P2PNode};
 
-async fn run_node(mut node: P2PNode, rx: mpsc::UnboundedReceiver<P2PMessage>, counter: Arc<AtomicUsize>) {
-    node.run_loop(move |msg, _| {
-        if matches!(msg, P2PMessage::Ping) {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }
-    }, Some(rx)).await;
+async fn run_node(
+    mut node: P2PNode,
+    rx: mpsc::UnboundedReceiver<P2PMessage>,
+    counter: Arc<AtomicUsize>,
+) {
+    node.run_loop(
+        move |msg, _| {
+            if matches!(msg, P2PMessage::Ping) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+        Some(rx),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -17,8 +28,8 @@ async fn run_node(mut node: P2PNode, rx: mpsc::UnboundedReceiver<P2PMessage>, co
 async fn test_multi_node_ping() {
     let base = 32000u16;
     let addr0: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base).parse().unwrap();
-    let addr1: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base+1).parse().unwrap();
-    let addr2: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base+2).parse().unwrap();
+    let addr1: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base + 1).parse().unwrap();
+    let addr2: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base + 2).parse().unwrap();
 
     let params = GossipParams::default();
     let mut n0 = P2PNode::new(addr0.clone(), false, params).await.unwrap();
@@ -46,6 +57,10 @@ async fn test_multi_node_ping() {
 
     assert!(counter.load(Ordering::SeqCst) >= 2);
 
-    drop(tx0);drop(tx1);drop(tx2);
-    h0.abort();h1.abort();h2.abort();
+    drop(tx0);
+    drop(tx1);
+    drop(tx2);
+    h0.abort();
+    h1.abort();
+    h2.abort();
 }

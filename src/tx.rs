@@ -17,6 +17,7 @@ pub struct TransferTx {
 }
 
 impl TransferTx {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         from: usize,
         to: usize,
@@ -166,6 +167,7 @@ pub enum Tx {
 }
 
 impl Tx {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         from: usize,
         to: usize,

@@ -10,6 +10,7 @@ use your_coin::{
     apply_transactions, bls::BlsKeypair, ledger::Ledger, tx::Tx, witness::Witness, Config,
 };
 
+#[allow(clippy::field_reassign_with_default)]
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
     let rng = &mut thread_rng();

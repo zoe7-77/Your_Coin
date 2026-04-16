@@ -289,7 +289,7 @@ impl P2PNode {
             .build();
         swarm
             .listen_on(listen_addr.clone())
-            .map_err(|e| io::Error::other(e))?;
+            .map_err(io::Error::other)?;
 
         Ok(P2PNode {
             peer_id,
@@ -347,9 +347,7 @@ impl P2PNode {
 
     /// 手动dial新的节点
     pub fn dial(&mut self, addr: Multiaddr) -> io::Result<()> {
-        self.swarm
-            .dial(addr.clone())
-            .map_err(|e| io::Error::other(e))?;
+        self.swarm.dial(addr.clone()).map_err(io::Error::other)?;
         self.add_known_addr(addr);
         Ok(())
     }
@@ -406,12 +404,10 @@ impl P2PNode {
                                     }
                                 }
                             }
-                            SwarmEvent::Behaviour(P2PEvent::Gossip(ev)) => {
-                                if let GossipsubEvent::Message{message, ..} = ev {
+                            SwarmEvent::Behaviour(P2PEvent::Gossip(GossipsubEvent::Message { message, .. })) => {
                                     if let Ok(msg) = bincode::deserialize::<P2PMessage>(&message.data) {
                                         on_msg(msg, message.source.unwrap_or_else(PeerId::random));
                                     }
-                                }
                             }
                             SwarmEvent::Behaviour(P2PEvent::Kad(_)) => {}
                             SwarmEvent::ConnectionEstablished { peer_id, .. } => {

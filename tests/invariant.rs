@@ -1,13 +1,14 @@
-use your_coin::{ledger::Ledger, Config};
-use quickcheck::quickcheck;
 use ark_bls12_381::Bls12_381;
-use ark_poly_commit::kzg10::{KZG10, Powers, VerifierKey};
 use ark_poly::univariate::DensePolynomial;
+use ark_poly_commit::kzg10::{Powers, VerifierKey, KZG10};
 use ark_serialize::CanonicalSerialize;
+use quickcheck::quickcheck;
 use rand::thread_rng;
 use std::borrow::Cow;
 use tempfile::NamedTempFile;
+use your_coin::{ledger::Ledger, Config};
 
+#[allow(clippy::field_reassign_with_default)]
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
     let rng = &mut thread_rng();

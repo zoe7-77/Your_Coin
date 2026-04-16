@@ -1,13 +1,13 @@
-use serde::{Serialize, Deserialize};
+use crate::error::{Result, YourCoinError};
 use ark_bls12_381::Bls12_381;
 use ark_poly_commit::kzg10::Proof;
-use ark_serialize::{CanonicalSerialize, CanonicalDeserialize};
-use crate::error::{YourCoinError, Result};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use serde::{Deserialize, Serialize};
 
 /// 见证结构体（简单包装KZG Proof，便于序列化和扩展）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Witness {
-    pub proof: Vec<u8>,  // bincode序列化后的KZG Proof
+    pub proof: Vec<u8>,     // bincode序列化后的KZG Proof
     pub account_idx: usize, // 证明的是哪个账户
 }
 
@@ -68,8 +68,8 @@ impl WitnessBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_poly_commit::kzg10::Proof;
     use ark_bls12_381::Bls12_381;
+    use ark_poly_commit::kzg10::Proof;
 
     #[test]
     fn test_witness_serialize() {

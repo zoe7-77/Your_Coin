@@ -1,12 +1,12 @@
-use your_coin::{Ledger, RegistrationTracker, Config, Storage};
 use ark_bls12_381::Bls12_381;
-use ark_poly_commit::kzg10::{KZG10, Powers, VerifierKey};
 use ark_poly::univariate::DensePolynomial;
+use ark_poly_commit::kzg10::{Powers, VerifierKey, KZG10};
 use ark_serialize::CanonicalSerialize;
 use rand::thread_rng;
 use std::borrow::Cow;
 use tempfile::NamedTempFile;
-use your_coin::ledger::{ARCHIVE_REWARD, VOTING_REWARD, ANNUAL_INFLATION_AMOUNT};
+use your_coin::ledger::{ANNUAL_INFLATION_AMOUNT, ARCHIVE_REWARD, VOTING_REWARD};
+use your_coin::{Config, Ledger, RegistrationTracker, Storage};
 
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
@@ -30,15 +30,17 @@ fn gen_temp_config() -> (Config, NamedTempFile) {
     powers.serialize_uncompressed(&mut tmp).unwrap();
     vk.serialize_uncompressed(&mut tmp).unwrap();
 
-    let mut cfg = Config::default();
-    cfg.kzg_params_path = tmp.path().to_string_lossy().into();
-    cfg.kzg_params_hash = String::new();
+    let cfg = Config {
+        kzg_params_path: tmp.path().to_string_lossy().into(),
+        kzg_params_hash: String::new(),
+        ..Default::default()
+    };
     (cfg, tmp)
 }
 
 #[test]
 fn test_registration_tiers_and_ip_limits() {
-    let mut reg = RegistrationTracker::new();
+    let reg = RegistrationTracker::new();
 
     assert_eq!(reg.register("1.1.1.1").unwrap(), 100_000);
     assert!(reg.register("1.1.1.1").is_none());
@@ -93,7 +95,10 @@ fn test_archive_rewards_and_penalties() {
     // success reward
     ledger.apply_archive_result(archiver, true).unwrap();
     assert_eq!(ledger.balances[archiver], ARCHIVE_REWARD);
-    assert_eq!(ledger.balances[Ledger::GENESIS_INDEX], 5000 - ARCHIVE_REWARD);
+    assert_eq!(
+        ledger.balances[Ledger::GENESIS_INDEX],
+        5000 - ARCHIVE_REWARD
+    );
 
     // failure penalty
     ledger.apply_archive_result(archiver, false).unwrap();
@@ -107,7 +112,7 @@ fn test_full_registration_flow() {
     let store_dir = tempfile::tempdir().unwrap();
     let storage = Storage::open(store_dir.path()).unwrap();
     let mut ledger = Ledger::new_with_store(vec![1_000_000], Some(&storage), &cfg).unwrap();
-    let mut reg = RegistrationTracker::load_from_storage(&storage).unwrap();
+    let reg = RegistrationTracker::load_from_storage(&storage).unwrap();
 
     let reward = reg.register("1.1.1.1").expect("allowed");
     let idx = ledger.create_account_from_genesis(reward).unwrap();

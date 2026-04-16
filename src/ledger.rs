@@ -110,7 +110,7 @@ impl Clone for Ledger {
                 .iter()
                 .map(|n| AtomicU64::new(n.load(Ordering::Relaxed)))
                 .collect(),
-            commitment: self.commitment.clone(),
+            commitment: self.commitment,
             poly: self.poly.clone(),
             lagrange_cache: LruCache::new(NonZeroUsize::new(1024).expect("cache size")),
             total_supply: self.total_supply,
@@ -300,8 +300,7 @@ impl Ledger {
         let (commitment, _rand) =
             KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &poly, None, Some(&mut OsRng))
                 .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
-        self.lagrange_cache
-            .put(idx, (poly.clone(), commitment.clone()));
+        self.lagrange_cache.put(idx, (poly.clone(), commitment));
         Ok((poly, commitment))
     }
 
@@ -391,7 +390,7 @@ impl Ledger {
     /// Dynamically recycle a fraction of inactive accounts
     pub fn lazy_recycle_accounts_dynamic(&mut self) -> Result<()> {
         let pct = self.balances.len().max(1) / 100;
-        let n = pct.max(20).min(500);
+        let n = pct.clamp(20, 500);
         self.lazy_recycle_accounts(n)
     }
 
@@ -451,7 +450,7 @@ impl Ledger {
         let stakes = vec![0u64; len];
         let total_supply = Self::calc_total_supply(&balances, &stakes)?;
         let nonces = if let Some(ns) = nonces_from_store {
-            ns.into_iter().map(|v| AtomicU64::new(v)).collect()
+            ns.into_iter().map(AtomicU64::new).collect()
         } else {
             (0..len).map(|_| AtomicU64::new(0)).collect()
         };
@@ -510,7 +509,7 @@ impl Ledger {
 
     /// 更新某账户余额，并重新计算commitment
     pub fn update_balance(&mut self, idx: usize, new_balance: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(idx)?;
 
         let new_len = self.balances.len().max(idx + 1);
@@ -539,7 +538,7 @@ impl Ledger {
 
     /// Transfer coins from the genesis pool to an existing account
     pub fn transfer_from_genesis(&mut self, to_idx: usize, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(to_idx)?;
 
         let new_len = self.balances.len().max(to_idx + 1);
@@ -579,7 +578,7 @@ impl Ledger {
 
     /// Create a new account funded from the genesis pool
     pub fn create_account_from_genesis(&mut self, amt: u64) -> Result<usize> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         let idx = if let Some(i) = self.recycled.pop() {
             i
         } else {
@@ -596,7 +595,7 @@ impl Ledger {
 
     /// Mint new coins into the genesis pool
     pub fn credit_genesis(&mut self, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         let new_bal = self.balances[Self::GENESIS_INDEX]
             .checked_add(amt)
             .ok_or(YourCoinError::Overflow)?;
@@ -610,7 +609,7 @@ impl Ledger {
 
     /// Apply archive reward or penalty depending on success
     pub fn apply_archive_result(&mut self, idx: usize, success: bool) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         if success {
             if self.balances[Self::GENESIS_INDEX] >= ARCHIVE_REWARD {
                 self.transfer_from_genesis(idx, ARCHIVE_REWARD)?;
@@ -632,7 +631,7 @@ impl Ledger {
 
     /// Apply inflation by minting (numerator/denominator)% of total supply
     pub fn apply_inflation(&mut self, num: u64, denom: u64) -> Result<u64> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         if denom == 0 {
             return Err(YourCoinError::InvalidTx(
                 "denominator cannot be zero".into(),
@@ -670,7 +669,7 @@ impl Ledger {
 
     /// Move balance into staking balance
     pub fn stake(&mut self, idx: usize, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(idx)?;
         if self.balances.get(idx).copied().unwrap_or(0) < amt {
             return Err(YourCoinError::InsufficientBalance);
@@ -693,7 +692,7 @@ impl Ledger {
 
     /// Move stake back to spendable balance
     pub fn unstake(&mut self, idx: usize, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(idx)?;
         if self.stakes.get(idx).copied().unwrap_or(0) < amt {
             return Err(YourCoinError::InsufficientBalance);
@@ -710,7 +709,7 @@ impl Ledger {
 
     /// Slash stake due to misbehavior, funds moved to genesis
     pub fn slash(&mut self, idx: usize, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(idx)?;
         if self.stakes.get(idx).copied().unwrap_or(0) < amt {
             return Err(YourCoinError::InsufficientBalance);
@@ -748,17 +747,16 @@ impl Ledger {
         type F = <Bls12_381 as Pairing>::ScalarField;
         let domain = GeneralEvaluationDomain::<F>::new(params.domain_size).expect("invalid domain");
         let point = domain.element(proof.idx);
-        if let Ok(true) = KZG10::<Bls12_381, DensePolynomial<_>>::check(
-            &params.kzg_vk,
-            new_commit,
-            point,
-            balance_to_field(proof.new_balance),
-            &proof.witness,
-        ) {
-            true
-        } else {
-            false
-        }
+        matches!(
+            KZG10::<Bls12_381, DensePolynomial<_>>::check(
+                &params.kzg_vk,
+                new_commit,
+                point,
+                balance_to_field(proof.new_balance),
+                &proof.witness,
+            ),
+            Ok(true)
+        )
     }
 
     /// 刷新某账户的见证（重新生成）
@@ -768,13 +766,13 @@ impl Ledger {
         let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
         let point = domain.element(idx);
         let ck = self.ck_for_current_domain();
-        kzg_open(&ck, &self.poly, point, &Randomness::empty()).map_err(Into::into)
+        kzg_open(&ck, &self.poly, point, &Randomness::empty())
     }
 
     /// 多账户批量更新（如转账），idxs = [a, b]，news = [new_a, new_b]
     #[allow(dead_code)]
     pub fn batch_update(&mut self, idxs: &[usize], news: &[u64]) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
 
         let max_idx = idxs.iter().copied().max().unwrap_or(0);
         let new_len = self.balances.len().max(max_idx + 1);
@@ -802,7 +800,7 @@ impl Ledger {
 
     /// 账户间转账
     pub fn transfer(&mut self, from: usize, to: usize, amt: u64) -> Result<()> {
-        let _ = self.lazy_recycle_accounts_dynamic()?;
+        self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(from)?;
         self.ensure_idx(to)?;
         if self.balances.get(from).copied().unwrap_or(0) < amt {
@@ -909,9 +907,11 @@ mod tests {
         powers.serialize_uncompressed(&mut tmp).unwrap();
         vk.serialize_uncompressed(&mut tmp).unwrap();
 
-        let mut cfg = crate::config::Config::default();
-        cfg.kzg_params_path = tmp.path().to_string_lossy().into();
-        cfg.kzg_params_hash = String::new();
+        let cfg = crate::config::Config {
+            kzg_params_path: tmp.path().to_string_lossy().into(),
+            kzg_params_hash: String::new(),
+            ..Default::default()
+        };
         (cfg, tmp)
     }
 
@@ -948,10 +948,10 @@ mod tests {
         let balances = vec![10u64, 20, 0];
         let (cfg, _tmp) = gen_temp_config();
         let mut ledger = Ledger::new(balances, &cfg).unwrap();
-        let _old_commit = ledger.commitment.clone();
+        let _old_commit = ledger.commitment;
         ledger.transfer(0, 1, 10).unwrap();
         let proof = ledger.update_with_proof(1, 30).unwrap();
-        let new_commit = ledger.commitment.clone();
+        let new_commit = ledger.commitment;
         let params = LedgerParams {
             domain_size: ledger.domain_size,
             kzg_ck: ledger.ck_for_current_domain(),

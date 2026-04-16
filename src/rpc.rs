@@ -1,8 +1,8 @@
 use crate::tx::TransferTx;
-use crate::{Ledger, Tx, RegistrationTracker, Storage};
+use crate::{Ledger, RegistrationTracker, Storage, Tx};
+use hyper::server::conn::AddrStream;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{body::HttpBody, Body, Method, Request, Response, Server, StatusCode};
-use hyper::server::conn::AddrStream;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
@@ -61,15 +61,16 @@ async fn handle_request(
                 let nonce = led.nonces[idx].load(Ordering::SeqCst);
                 (bal, nonce)
             };
-            let body = match serde_json::to_vec(&serde_json::json!({"balance": bal, "nonce": nonce})) {
-                Ok(b) => b,
-                Err(_) => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::INTERNAL_SERVER_ERROR)
-                        .body(Body::from("encode error"))
-                        .unwrap());
-                }
-            };
+            let body =
+                match serde_json::to_vec(&serde_json::json!({"balance": bal, "nonce": nonce})) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        return Ok(Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Body::from("encode error"))
+                            .unwrap());
+                    }
+                };
             Ok(Response::new(Body::from(body)))
         }
         (&Method::GET, "/commitment") => {
@@ -98,7 +99,7 @@ async fn handle_request(
                             .unwrap());
                     }
                 };
-                if let Err(_) = led.commitment.serialize_uncompressed(&mut buf) {
+                if led.commitment.serialize_uncompressed(&mut buf).is_err() {
                     return Ok(Response::builder()
                         .status(StatusCode::INTERNAL_SERVER_ERROR)
                         .body(Body::from("serialize error"))
@@ -155,7 +156,8 @@ async fn handle_request(
             if let Err(e) = reg.save_to_storage(&store) {
                 log::error!("[RPC] save registration failed: {:?}", e);
             }
-            let body = serde_json::to_vec(&serde_json::json!({"account": idx, "reward": reward})).unwrap();
+            let body =
+                serde_json::to_vec(&serde_json::json!({"account": idx, "reward": reward})).unwrap();
             Ok(Response::new(Body::from(body)))
         }
         (&Method::POST, "/transfer") => {
@@ -253,7 +255,14 @@ pub async fn start_rpc_server(
             let s = store.clone();
             Ok::<_, hyper::Error>(service_fn(move |mut req| {
                 req.extensions_mut().insert(peer_addr);
-                handle_request(req, ledger.clone(), tx_pool.clone(), k.clone(), r.clone(), s.clone())
+                handle_request(
+                    req,
+                    ledger.clone(),
+                    tx_pool.clone(),
+                    k.clone(),
+                    r.clone(),
+                    s.clone(),
+                )
             }))
         }
     });

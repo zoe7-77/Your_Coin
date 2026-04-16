@@ -54,19 +54,16 @@ pub fn transfer(to: usize, amt: u64) -> Result<Vec<u8>, JsError> {
     } else {
         amt
     };
-    tmp
-        .batch_update(&[from_idx, to], &[new_from, new_to])
+    tmp.batch_update(&[from_idx, to], &[new_from, new_to])
         .map_err(|e| JsError::new(&e.to_string()))?;
     let out_from = Witness::from_proof(
-        &tmp
-            .gen_witness(from_idx)
+        &tmp.gen_witness(from_idx)
             .map_err(|e| JsError::new(&e.to_string()))?,
         from_idx,
     )
     .map_err(|e| JsError::new(&e.to_string()))?;
     let out_to = Witness::from_proof(
-        &tmp
-            .gen_witness(to)
+        &tmp.gen_witness(to)
             .map_err(|e| JsError::new(&e.to_string()))?,
         to,
     )
@@ -74,5 +71,4 @@ pub fn transfer(to: usize, amt: u64) -> Result<Vec<u8>, JsError> {
     let tx = Tx::new(from_idx, to, amt, nonce, pi_in, out_from, out_to, &KEYPAIR)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(bincode::serialize(&tx).map_err(|e| JsError::new(&e.to_string()))?)
-
 }

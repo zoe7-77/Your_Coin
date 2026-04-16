@@ -39,7 +39,10 @@ fn test_end_to_end_transfer_and_archive() {
     let pi_in = {
         let led = ledger.read().unwrap();
         let proof = led.gen_witness(from_idx).unwrap();
-        Witness::from_proof(&proof, from_idx).unwrap().to_bytes().unwrap()
+        Witness::from_proof(&proof, from_idx)
+            .unwrap()
+            .to_bytes()
+            .unwrap()
     };
 
     // 2.2 预演新余额，生成新见证
@@ -47,7 +50,8 @@ fn test_end_to_end_transfer_and_archive() {
     tmp_bal[from_idx] -= amt;
     tmp_bal[to_idx] += amt;
     let tmp_ledger = Ledger::new(tmp_bal.clone(), &cfg).unwrap();
-    let out_from = Witness::from_proof(&tmp_ledger.gen_witness(from_idx).unwrap(), from_idx).unwrap();
+    let out_from =
+        Witness::from_proof(&tmp_ledger.gen_witness(from_idx).unwrap(), from_idx).unwrap();
     let out_to = Witness::from_proof(&tmp_ledger.gen_witness(to_idx).unwrap(), to_idx).unwrap();
 
     // 2.3 构造并签名交易
@@ -60,7 +64,8 @@ fn test_end_to_end_transfer_and_archive() {
         out_from,
         out_to,
         &alice_kp,
-    ).unwrap();
+    )
+    .unwrap();
 
     // 2.4 验证签名与见证（模拟链上校验）
     {
@@ -111,10 +116,11 @@ fn test_vrf_proposer_and_agg_sig() {
     let bytes = bincode::serialize(&header).unwrap();
     let agg = aggregate_block_signatures(&bls_keys, &bytes).expect("agg fail");
     header.agg_sig = agg.to_bytes().to_vec();
-    let pks: Vec<_> = bls_keys.iter().map(|k| k.public.clone()).collect();
-    assert!(your_coin::block::verify_block_header(&header, &pks, (pks.len()*2)/3).is_ok());
+    let pks: Vec<_> = bls_keys.iter().map(|k| k.public).collect();
+    assert!(your_coin::block::verify_block_header(&header, &pks, (pks.len() * 2) / 3).is_ok());
 }
 
+#[allow(clippy::field_reassign_with_default)]
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
     let rng = &mut thread_rng();
@@ -147,7 +153,7 @@ fn gen_temp_config() -> (Config, NamedTempFile) {
 fn test_block_verify_reject_bad_signers() {
     // prepare keys
     let bls_keys: Vec<_> = (0..2).map(|_| BlsKeypair::generate().expect("t")).collect();
-    let pks: Vec<_> = bls_keys.iter().map(|k| k.public.clone()).collect();
+    let pks: Vec<_> = bls_keys.iter().map(|k| k.public).collect();
 
     // duplicate signer
     let mut header = BlockHeader {
@@ -161,7 +167,7 @@ fn test_block_verify_reject_bad_signers() {
     let agg =
         aggregate_block_signatures(&[bls_keys[0].clone(), bls_keys[0].clone()], &bytes).unwrap();
     header.agg_sig = agg.to_bytes().to_vec();
-    assert!(your_coin::block::verify_block_header(&header, &pks, (pks.len()*2)/3).is_err());
+    assert!(your_coin::block::verify_block_header(&header, &pks, (pks.len() * 2) / 3).is_err());
 
     // unknown signer index
     let mut header2 = BlockHeader {
@@ -174,7 +180,7 @@ fn test_block_verify_reject_bad_signers() {
     let bytes2 = bincode::serialize(&header2).unwrap();
     let agg2 = aggregate_block_signatures(&[bls_keys[0].clone()], &bytes2).unwrap();
     header2.agg_sig = agg2.to_bytes().to_vec();
-    assert!(your_coin::block::verify_block_header(&header2, &pks, (pks.len()*2)/3).is_err());
+    assert!(your_coin::block::verify_block_header(&header2, &pks, (pks.len() * 2) / 3).is_err());
 
     // signer index does not match actual signer
     let mut header3 = BlockHeader {
@@ -188,7 +194,7 @@ fn test_block_verify_reject_bad_signers() {
     let sig3 = BlsSignature::sign(&bls_keys[0].secret, &bytes3, your_coin::bls::DST_BLOCK_SIG);
     let agg3 = BlsAggSignature::aggregate(&[sig3]).unwrap();
     header3.agg_sig = agg3.to_bytes().to_vec();
-    assert!(your_coin::block::verify_block_header(&header3, &pks, (pks.len()*2)/3).is_err());
+    assert!(your_coin::block::verify_block_header(&header3, &pks, (pks.len() * 2) / 3).is_err());
 }
 
 #[test]

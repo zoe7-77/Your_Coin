@@ -1,12 +1,19 @@
-use your_coin::{bls::{BlsKeypair, BlsAggSignature, BlsSignature}, ledger::Ledger, tx::Tx, witness::Witness, Config};
 use ark_bls12_381::Bls12_381;
-use ark_poly_commit::kzg10::{KZG10, Powers, VerifierKey};
 use ark_poly::univariate::DensePolynomial;
+use ark_poly_commit::kzg10::{Powers, VerifierKey, KZG10};
 use ark_serialize::CanonicalSerialize;
 use rand::thread_rng;
 use std::borrow::Cow;
 use tempfile::NamedTempFile;
+use your_coin::{
+    bls::{BlsAggSignature, BlsKeypair, BlsSignature},
+    ledger::Ledger,
+    tx::Tx,
+    witness::Witness,
+    Config,
+};
 
+#[allow(clippy::field_reassign_with_default)]
 fn gen_temp_config() -> (Config, NamedTempFile) {
     let mut tmp = NamedTempFile::new().unwrap();
     let rng = &mut thread_rng();
@@ -42,7 +49,7 @@ fn test_invalid_signer_rejected() {
     let sig = BlsSignature::sign(&signer.secret, msg, your_coin::bls::DST_TX_SIG);
     let agg = BlsAggSignature::aggregate(&[sig]).expect("agg");
     // Verify against wrong public key
-    assert!(!agg.verify(&[bad_signer.public.clone()], msg, your_coin::bls::DST_TX_SIG));
+    assert!(!agg.verify(&[bad_signer.public], msg, your_coin::bls::DST_TX_SIG));
 }
 
 #[test]
@@ -50,15 +57,21 @@ fn test_replay_old_nonce() {
     // Use witness replay as nonce replay analogue
     let (mut cfg, _tmp) = gen_temp_config();
     let keypair = BlsKeypair::generate().expect("test");
-    cfg.initial_balances = vec![(hex::encode(keypair.public_bytes()), 100u64), ("".into(), 0)];
+    cfg.initial_balances = vec![
+        (hex::encode(keypair.public_bytes()), 100u64),
+        ("".into(), 0),
+    ];
     let mut ledger = Ledger::new(vec![100u64, 0], &cfg).unwrap();
 
     // create tx from account 0 to 1
     let proof_in = ledger.gen_witness(0).unwrap();
-    let pi_in = Witness::from_proof(&proof_in, 0).unwrap().to_bytes().unwrap();
+    let pi_in = Witness::from_proof(&proof_in, 0)
+        .unwrap()
+        .to_bytes()
+        .unwrap();
 
     let mut tmp = ledger.clone();
-    tmp.batch_update(&[0,1], &[50,50]).unwrap();
+    tmp.batch_update(&[0, 1], &[50, 50]).unwrap();
     let out_from = Witness::from_proof(&tmp.gen_witness(0).unwrap(), 0).unwrap();
     let out_to = Witness::from_proof(&tmp.gen_witness(1).unwrap(), 1).unwrap();
     let tx = Tx::new(0, 1, 50, 0, pi_in.clone(), out_from, out_to, &keypair).unwrap();
@@ -81,5 +94,5 @@ fn test_duplicate_signer_indices() {
     let sig2 = BlsSignature::sign(&k2.secret, msg, your_coin::bls::DST_TX_SIG);
     let agg = BlsAggSignature::aggregate(&[sig1, sig2]).expect("agg");
     // Duplicate signer indices when verifying
-    assert!(!agg.verify(&[k1.public.clone(), k1.public.clone()], msg, your_coin::bls::DST_TX_SIG));
+    assert!(!agg.verify(&[k1.public, k1.public], msg, your_coin::bls::DST_TX_SIG));
 }

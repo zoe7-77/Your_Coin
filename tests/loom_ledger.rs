@@ -43,13 +43,21 @@ fn loom_total_supply_constant() {
 
         let pool_p1 = Arc::clone(&pool);
         let prod1 = thread::spawn(move || {
-            let tx = SimpleTx { from: 0, to: 1, amt: 1 };
+            let tx = SimpleTx {
+                from: 0,
+                to: 1,
+                amt: 1,
+            };
             pool_p1.lock().unwrap().push_back(tx);
         });
 
         let pool_p2 = Arc::clone(&pool);
         let prod2 = thread::spawn(move || {
-            let tx = SimpleTx { from: 0, to: 1, amt: 1 };
+            let tx = SimpleTx {
+                from: 0,
+                to: 1,
+                amt: 1,
+            };
             pool_p2.lock().unwrap().push_back(tx);
         });
 
