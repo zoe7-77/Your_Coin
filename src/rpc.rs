@@ -1,4 +1,4 @@
-use crate::tx::TransferTx;
+use crate::tx::{GovProposal, TransferTx};
 use crate::{Ledger, RegistrationTracker, Storage, Tx};
 use hyper::server::conn::AddrStream;
 use hyper::service::{make_service_fn, service_fn};
@@ -18,7 +18,32 @@ async fn handle_request(
     store: Storage,
 ) -> Result<Response<Body>, hyper::Error> {
     match (req.method(), req.uri().path()) {
-        (&Method::GET, path) if path.starts_with("/balance/") => {
+        (
+            &Method::GET,
+            path @ ("/wallet/"
+            | "/wallet/wallet.js"
+            | "/wallet/pkg/your_coin.js"
+            | "/wallet/pkg/your_coin_bg.wasm"),
+        ) => {
+            let (file, mime) = match path {
+                "/wallet/" => ("web/index.html", "text/html; charset=utf-8"),
+                "/wallet/wallet.js" => ("web/wallet.js", "text/javascript"),
+                "/wallet/pkg/your_coin.js" => ("web/pkg/your_coin.js", "text/javascript"),
+                _ => ("web/pkg/your_coin_bg.wasm", "application/wasm"),
+            };
+            let Ok(data) = tokio::fs::read(file).await else {
+                return Ok(Response::builder()
+                    .status(404)
+                    .body(Body::from("Build web/build.sh first"))
+                    .unwrap());
+            };
+            Ok(Response::builder().header("content-type",mime)
+                .header("cache-control","no-store")
+                .header("x-content-type-options","nosniff")
+                .header("content-security-policy","default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src data:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+                .body(Body::from(data)).unwrap())
+        }
+        (&Method::GET, path) if path.starts_with("/balance/") || path.starts_with("/receipt/") => {
             use subtle::ConstantTimeEq;
             let authorized = req
                 .headers()
@@ -31,6 +56,18 @@ async fn handle_request(
                     .status(StatusCode::UNAUTHORIZED)
                     .body(Body::from("unauthorized"))
                     .unwrap());
+            }
+            if let Some(id) = path.strip_prefix("/receipt/") {
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(Response::builder().status(400).body(Body::empty()).unwrap());
+                }
+                return Ok(match store.receipt(id) {
+                    Ok(height) => Response::builder()
+                        .header("cache-control", "no-store")
+                        .body(Body::from(serde_json::json!({"height":height}).to_string()))
+                        .unwrap(),
+                    Err(_) => Response::builder().status(500).body(Body::empty()).unwrap(),
+                });
             }
             let idx: usize = match path.trim_start_matches("/balance/").parse() {
                 Ok(i) => i,
@@ -73,7 +110,7 @@ async fn handle_request(
                 };
             Ok(Response::new(Body::from(body)))
         }
-        (&Method::GET, "/commitment") => {
+        (&Method::GET, "/commitment" | "/governance" | "/wallet/state") => {
             use ark_serialize::CanonicalSerialize;
             use subtle::ConstantTimeEq;
             let authorized = req
@@ -99,6 +136,35 @@ async fn handle_request(
                             .unwrap());
                     }
                 };
+                if req.uri().path() == "/governance" {
+                    let state = serde_json::json!({"epoch":led.governance.epoch,"commands":led.governance.commands});
+                    return Ok(Response::new(Body::from(state.to_string())));
+                }
+                if req.uri().path() == "/wallet/state" {
+                    if led.commitment.serialize_uncompressed(&mut buf).is_err() {
+                        return Ok(Response::builder().status(500).body(Body::empty()).unwrap());
+                    }
+                    let nonces: Vec<_> = led
+                        .nonces
+                        .iter()
+                        .map(|n| n.load(Ordering::SeqCst))
+                        .collect();
+                    let accounts: Vec<_> = led
+                        .config
+                        .initial_balances
+                        .iter()
+                        .map(|(pk, _)| pk.to_ascii_lowercase())
+                        .collect();
+                    let state = serde_json::json!({"chain":led.config.chain_name,"height":led.current_round,
+                        "accounts":accounts,"balances":led.balances,"nonces":nonces,
+                        "display":led.balances.iter().map(u64::to_string).collect::<Vec<_>>(),
+                        "kzg_hash":led.config.kzg_params_hash,"commitment":hex::encode(buf)});
+                    return Ok(Response::builder()
+                        .header("cache-control", "no-store")
+                        .header("content-type", "application/json")
+                        .body(Body::from(state.to_string()))
+                        .unwrap());
+                }
                 if led.commitment.serialize_uncompressed(&mut buf).is_err() {
                     return Ok(Response::builder()
                         .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -110,6 +176,15 @@ async fn handle_request(
         }
         (&Method::POST, "/register") => {
             use std::net::SocketAddr;
+            if !ledger
+                .read()
+                .is_ok_and(|l| l.config.initial_stakes.is_empty())
+            {
+                return Ok(Response::builder()
+                    .status(StatusCode::FORBIDDEN)
+                    .body(Body::from("local registration disabled for validators"))
+                    .unwrap());
+            }
             let ip = req
                 .extensions()
                 .get::<SocketAddr>()
@@ -136,13 +211,13 @@ async fn handle_request(
                 };
                 match led.create_account_from_genesis(reward) {
                     Ok(i) => {
-                        let _ = store.save_balances(&led.balances);
-                        let nonce_vals: Vec<u64> = led
-                            .nonces
-                            .iter()
-                            .map(|n| n.load(Ordering::SeqCst))
-                            .collect();
-                        let _ = store.save_nonces(&nonce_vals);
+                        if let Err(e) = store.save_accounts(&led) {
+                            log::error!("[RPC] save accounts failed: {e:?}");
+                            return Ok(Response::builder()
+                                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(Body::from("storage error"))
+                                .unwrap());
+                        }
                         i
                     }
                     Err(_) => {
@@ -160,7 +235,7 @@ async fn handle_request(
                 serde_json::to_vec(&serde_json::json!({"account": idx, "reward": reward})).unwrap();
             Ok(Response::new(Body::from(body)))
         }
-        (&Method::POST, "/transfer") => {
+        (&Method::POST, "/transfer" | "/governance") => {
             use subtle::ConstantTimeEq;
             let authorized = req
                 .headers()
@@ -174,22 +249,25 @@ async fn handle_request(
                     .body(Body::from("unauthorized"))
                     .unwrap());
             }
-            if let Some(hint) = req.body().size_hint().upper() {
-                if hint as usize > MAX_BODY_LEN {
+            let governance = req.uri().path() == "/governance";
+            let mut body = req.into_body();
+            let mut whole = Vec::new();
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk?;
+                if chunk.len() > MAX_BODY_LEN - whole.len() {
                     return Ok(Response::builder()
                         .status(StatusCode::PAYLOAD_TOO_LARGE)
                         .body(Body::from("body too large"))
                         .unwrap());
                 }
+                whole.extend_from_slice(&chunk);
             }
-            let whole = hyper::body::to_bytes(req.into_body()).await?;
-            if whole.len() > MAX_BODY_LEN {
-                return Ok(Response::builder()
-                    .status(StatusCode::PAYLOAD_TOO_LARGE)
-                    .body(Body::from("body too large"))
-                    .unwrap());
-            }
-            let tx: TransferTx = match serde_json::from_slice(&whole) {
+            let parsed = if governance {
+                serde_json::from_slice::<GovProposal>(&whole).map(Tx::Gov)
+            } else {
+                serde_json::from_slice::<TransferTx>(&whole).map(Tx::Transfer)
+            };
+            let tx = match parsed {
                 Ok(t) => t,
                 Err(_) => {
                     return Ok(Response::builder()
@@ -209,6 +287,8 @@ async fn handle_request(
                     }
                 };
                 tx.verify(&led).is_ok()
+                    && bincode::serialized_size(&tx)
+                        .is_ok_and(|size| size + 8 <= led.config.max_block_size as u64)
             };
             if !valid {
                 return Ok(Response::builder()
@@ -217,7 +297,19 @@ async fn handle_request(
                     .unwrap());
             }
             match tx_pool.lock() {
-                Ok(mut p) => p.push_back(Tx::Transfer(tx)),
+                Ok(mut p) => {
+                    if let Tx::Gov(g) = &tx {
+                        if p.iter()
+                            .any(|t| matches!(t,Tx::Gov(prev) if prev.sig == g.sig))
+                        {
+                            return Ok(Response::builder()
+                                .status(StatusCode::CONFLICT)
+                                .body(Body::from("duplicate vote"))
+                                .unwrap());
+                        }
+                    }
+                    p.push_back(tx)
+                }
                 Err(_) => {
                     return Ok(Response::builder()
                         .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -269,5 +361,55 @@ pub async fn start_rpc_server(
     let addr = ([127, 0, 0, 1], port).into();
     if let Err(e) = Server::bind(&addr).serve(make).await {
         log::error!("[RPC] server error: {:?}", e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlsKeypair, Config};
+
+    #[tokio::test]
+    async fn governance_endpoint_authenticates_and_deduplicates() {
+        let key = BlsKeypair::generate().unwrap();
+        let cfg = Config {
+            initial_balances: vec![(hex::encode(key.public_bytes()), 10)],
+            ..Config::default()
+        };
+        let ledger = Arc::new(RwLock::new(Ledger::new(vec![10], &cfg).unwrap()));
+        let pool = Arc::new(Mutex::new(VecDeque::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Storage::open(dir.path()).unwrap();
+        let reg = Arc::new(RegistrationTracker::new());
+        let send = |vote: &GovProposal, auth: &str| {
+            let request = Request::post("/governance")
+                .header("x-api-key", auth)
+                .body(Body::from(serde_json::to_vec(vote).unwrap()))
+                .unwrap();
+            handle_request(
+                request,
+                ledger.clone(),
+                pool.clone(),
+                "test".into(),
+                reg.clone(),
+                store.clone(),
+            )
+        };
+        let mut vote = GovProposal::new(0, "set_min_fee 3".into(), &key);
+        assert_eq!(
+            send(&vote, "bad").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(send(&vote, "test").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            send(&vote, "test").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        vote.cmd = "set_min_fee 5".into();
+        assert_eq!(
+            send(&vote, "test").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(pool.lock().unwrap().len(), 1);
     }
 }

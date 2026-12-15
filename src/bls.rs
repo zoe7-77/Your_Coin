@@ -9,7 +9,7 @@ use std::{
     io::{self, Read},
     path::Path,
 };
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const SECRET_KEY_LEN: usize = 32;
 pub const PUBLIC_KEY_LEN: usize = 48;
@@ -18,6 +18,26 @@ pub const DST_TX_SIG: &[u8] = b"YourCoin:TxSig";
 pub const DST_BLOCK_SIG: &[u8] = b"YourCoin:BlockSig";
 pub const DST_GOV_SIG: &[u8] = b"YourCoin:GovSig";
 const ARGON2_M_COST: u32 = 64 * 1024; // 64 MiB
+
+fn write_secret(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.set_len(0)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
 
 /// BLS12-381 秘钥对
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -67,10 +87,11 @@ impl BlsKeypair {
 
     /// 从十六进制文件加载私钥
     pub fn load_from_hex_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let mut s = String::new();
+        let mut s = Zeroizing::new(String::new());
         fs::File::open(&path)?.read_to_string(&mut s)?;
-        let bytes =
-            hex::decode(s.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = Zeroizing::new(
+            hex::decode(s.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        );
         if bytes.len() != SECRET_KEY_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -84,8 +105,8 @@ impl BlsKeypair {
     /// 将私钥保存为十六进制文件
     pub fn save_to_hex_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         log::warn!("save_to_hex_file is insecure: key stored unencrypted");
-        let hex_str = hex::encode(self.secret_bytes());
-        fs::write(path, hex_str)
+        let hex_str = Zeroizing::new(hex::encode(&*Zeroizing::new(self.secret_bytes())));
+        write_secret(path.as_ref(), hex_str.as_bytes())
     }
 
     /// 将私钥使用密码加密后保存
@@ -109,16 +130,16 @@ impl BlsKeypair {
         let params = Params::new(ARGON2_M_COST, 3, 1, Some(32))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         argon2
-            .hash_password_into(password.as_bytes(), &salt, &mut key)
+            .hash_password_into(password.as_bytes(), &salt, &mut *key)
             .map_err(|_| io::Error::other("kdf failed"))?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
-                    msg: self.secret_bytes().as_ref(),
+                    msg: Zeroizing::new(self.secret_bytes()).as_ref(),
                     aad: self.public_bytes().as_ref(),
                 },
             )
@@ -130,7 +151,7 @@ impl BlsKeypair {
         out.extend_from_slice(&self.public_bytes());
         out.extend_from_slice(&ciphertext);
         key.zeroize();
-        fs::write(path, hex::encode(out))
+        write_secret(path.as_ref(), hex::encode(out).as_bytes())
     }
 
     /// 从加密文件加载私钥
@@ -141,10 +162,11 @@ impl BlsKeypair {
             ChaCha20Poly1305, Key, Nonce,
         };
 
-        let mut s = String::new();
+        let mut s = Zeroizing::new(String::new());
         fs::File::open(&path)?.read_to_string(&mut s)?;
-        let bytes =
-            hex::decode(s.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = Zeroizing::new(
+            hex::decode(s.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        );
         if bytes.len() < 28 + PUBLIC_KEY_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -157,14 +179,16 @@ impl BlsKeypair {
         let params = Params::new(ARGON2_M_COST, 3, 1, Some(32))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         argon2
-            .hash_password_into(password.as_bytes(), salt, &mut key)
+            .hash_password_into(password.as_bytes(), salt, &mut *key)
             .map_err(|_| io::Error::other("kdf failed"))?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        let pt = cipher
-            .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "decrypt failed"))?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        let pt = Zeroizing::new(
+            cipher
+                .decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad })
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "decrypt failed"))?,
+        );
         if pt.len() != SECRET_KEY_LEN {
             key.zeroize();
             return Err(io::Error::new(

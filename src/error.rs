@@ -95,6 +95,7 @@ impl From<std::io::Error> for YourCoinError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl From<tokio::task::JoinError> for YourCoinError {
     fn from(e: tokio::task::JoinError) -> Self {
         YourCoinError::Unknown(format!("join error: {e}"))

@@ -16,6 +16,19 @@ pub struct VrfKeypair {
 }
 
 impl VrfKeypair {
+    /// Stable per-validator subkey. Only the compressed public key belongs in genesis.
+    pub fn for_validator(key: &crate::BlsKeypair) -> crate::error::Result<Self> {
+        use sha2::{Digest, Sha256};
+        let secret = zeroize::Zeroizing::new(key.secret_bytes());
+        let seed = zeroize::Zeroizing::new(<[u8; 32]>::from(
+            Sha256::new()
+                .chain_update(b"YourCoin/P256/validator/v1")
+                .chain_update(secret.as_slice())
+                .finalize(),
+        ));
+        Self::from_sk(seed.as_slice())
+    }
+
     /// 随机生成密钥对
     pub fn generate() -> crate::error::Result<Self> {
         use rand::RngCore;

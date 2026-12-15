@@ -1,30 +1,42 @@
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <title>YourCoin WASM Wallet</title>
-</head>
-<body>
-<h1>YourCoin WASM Wallet</h1>
-<p>Balance: <span id="balance">0</span></p>
-<input id="to" placeholder="to index">
-<input id="amt" placeholder="amount">
-<button id="send">Transfer</button>
-<pre id="log"></pre>
-<script type="module">
-import init, {wallet_pubkey, balance_of, transfer} from './pkg/your_coin.js';
-async function run() {
-    await init();
-    document.getElementById('balance').textContent = balance_of(0);
-    document.getElementById('send').onclick = () => {
-        const to = parseInt(document.getElementById('to').value || '0');
-        const amt = parseInt(document.getElementById('amt').value || '0');
-        const tx = transfer(to, amt);
-        document.getElementById('log').textContent = `TX bytes: ${tx}`;
-    };
-    console.log('Wallet pubkey', wallet_pubkey());
-}
-run();
-</script>
-</body>
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YourCoin · 节点钱包</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f6f4;color:#142e2b;font:16px/1.6 system-ui}
+main{max-width:530px;margin:4vh auto;padding:24px}header{font-weight:bold;color:#126451;display:flex;align-items:center;justify-content:space-between}
+h1{font-size:25px;margin:16px 0 0}p,small{color:#48645f}section{background:#113e37;color:white;border-radius:18px;padding:24px;margin:20px 0}
+strong{display:block;font-size:clamp(25px,7vw,36px);font-variant-numeric:tabular-nums}
+label,input,button{display:block;width:100%}input,button{padding:12px;border-radius:10px;font:inherit;margin:6px 0 16px}
+input{border:1px solid #8ea8a1}button{background:#116654;color:white;border:0;cursor:pointer}button:disabled{opacity:.5}
+button.link{width:auto;margin:0;padding:4px 8px;background:transparent;color:#146653;text-decoration:underline}
+output{display:block;overflow-wrap:anywhere;margin:10px 0}code{overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+<main>
+<header>YourCoin / WASM <button id="lock" class="link" hidden>锁定钱包</button></header>
+<h1 id="title">节点钱包</h1>
+<p id="network">正在加载签名模块…</p>
+<div id="login" hidden>
+<label>节点 API 密钥<input type="password" autocomplete="off" id="api"></label>
+<label>BLS 私钥<input type="password" autocomplete="off" id="secret" spellcheck="false" placeholder="64 位十六进制字符"></label>
+<small>仅使用自己信任的节点页面。私钥仅用于浏览器本地签名，60 秒无操作后锁定。</small>
+<button id="connect">连接当前节点</button>
+</div>
+<div id="account" hidden>
+<section><span id="owner">账户 1</span> · 可用余额<strong id="balance">加载中…</strong><span id="height"></span></section>
+<button class="link" id="refresh" hidden>刷新节点余额</button>
+<form>
+<label>收款账户编号<input id="to" inputmode="numeric" value="2" required></label>
+<label>转账金额<input id="amt" inputmode="numeric" placeholder="输入正整数" required></label>
+<button id="send" disabled>模拟转账</button>
+</form>
+<details><summary>账户公钥</summary><code id="pubkey"></code></details>
+</div>
+<output id="log" role="status"></output>
+<button id="check" class="link" hidden>重新查询回执</button>
+</main>
+<script type="module" src="./wallet.js"></script>
 </html>

@@ -15,3 +15,11 @@
 /data/db
 /data/conf
 /data/snap.*
+
+# Local node identities and backups
+/archive.key
+/p2p.key
+/node.key
+/data/backup/
+
+/web/pkg/

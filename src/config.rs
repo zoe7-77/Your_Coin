@@ -1,17 +1,20 @@
 use crate::error::{Result, YourCoinError};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{fs, io::Read, path::Path};
 
 const MAX_MIN_FEE: u64 = 1_000_000_000_000;
 const MAX_BLOCK_SIZE_LIMIT: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     // --- 基本链参数 ---
     pub chain_name: String,
     pub genesis_time: u64,
     pub block_time_secs: u64,
     pub initial_balances: Vec<(String, u64)>, // (address, amount)
+    pub validator_vrf_keys: Vec<String>,
+    pub initial_stakes: Vec<(usize, u64)>,
     pub max_block_size: usize,
     pub min_fee: u64,
 
@@ -72,6 +75,8 @@ impl Default for Config {
                 ("a622df1416322216cba0c6aa2d72b35b99a0ea3a993909a836ae67a2eac72e9ebcacf65cb9e8dd5cc0c1c5df48e77471".into(), 25_000_000),
                 ("b3cae7b182916dfc1dd13cf501d3cbd13deaae737bd6ef0e2ffd06fcb0e7135cc8865387423a8ab610b272e8bfd2a969".into(), 25_000_000),
             ],
+            validator_vrf_keys: vec![],
+            initial_stakes: vec![],
             max_block_size: 1024 * 200,
             min_fee: 0,
             p2p_port: 31001,
@@ -108,9 +113,50 @@ impl Config {
         {
             return Err(YourCoinError::ConfigError("port conflicts".into()));
         }
+        let mut vrfs = std::collections::HashSet::new();
+        if self.validator_vrf_keys.len() != self.initial_stakes.len()
+            || self.initial_stakes.len() > 256
+        {
+            return Err(YourCoinError::ConfigError(
+                "each validator requires a pinned VRF key (max 256)".into(),
+            ));
+        }
+        for key in &self.validator_vrf_keys {
+            let bytes =
+                hex::decode(key).map_err(|_| YourCoinError::ConfigError("bad VRF key".into()))?;
+            if bytes.len() != 33 || !matches!(bytes[0], 2 | 3) || !vrfs.insert(bytes) {
+                return Err(YourCoinError::ConfigError(
+                    "invalid or duplicate VRF key".into(),
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for &(index, stake) in &self.initial_stakes {
+            let Some((addr, balance)) = self.initial_balances.get(index) else {
+                return Err(YourCoinError::InvalidAccount);
+            };
+            let pk = hex::decode(addr)
+                .ok()
+                .and_then(|v| blst::min_pk::PublicKey::key_validate(&v).ok())
+                .ok_or(YourCoinError::InvalidAccount)?;
+            if index == 0 || stake == 0 || stake > *balance || !seen.insert(pk.to_bytes()) {
+                return Err(YourCoinError::ConfigError("invalid initial stakes".into()));
+            }
+        }
         if self.block_time_secs == 0 {
             return Err(YourCoinError::ConfigError(
                 "block_time_secs must be > 0".into(),
+            ));
+        }
+        if self.initial_balances.is_empty() {
+            return Err(YourCoinError::ConfigError("missing genesis account".into()));
+        }
+        if self.min_fee > MAX_MIN_FEE {
+            return Err(YourCoinError::ConfigError("min_fee too large".into()));
+        }
+        if self.max_block_size > MAX_BLOCK_SIZE_LIMIT {
+            return Err(YourCoinError::ConfigError(
+                "max_block_size too large".into(),
             ));
         }
         if self.max_block_size == 0 {
@@ -150,7 +196,7 @@ impl Config {
                 "invalid gossip mesh parameters".into(),
             ));
         }
-        if self.rpc_api_key.is_empty() {
+        if self.rpc_api_key.trim().is_empty() {
             return Err(YourCoinError::ConfigError(
                 "rpc_api_key must not be empty".into(),
             ));
@@ -159,9 +205,10 @@ impl Config {
     }
 
     /// Build GossipParams based on current configuration
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn gossip_params(&self) -> crate::p2p::GossipParams {
         crate::p2p::GossipParams {
-            heartbeat: Duration::from_secs(self.gossip_heartbeat_secs),
+            heartbeat: std::time::Duration::from_secs(self.gossip_heartbeat_secs),
             mesh_n: self.gossip_mesh_n,
             mesh_n_low: self.gossip_mesh_n_low,
             mesh_n_high: self.gossip_mesh_n_high,
@@ -174,8 +221,13 @@ impl Config {
         let mut file = fs::File::open(&path).map_err(|e| YourCoinError::FileIO(e.to_string()))?;
         let mut s = String::new();
         file.read_to_string(&mut s)?;
-        let cfg: Config =
-            toml::from_str(&s).map_err(|e| YourCoinError::ConfigError(e.to_string()))?;
+        let cfg: Config = toml::from_str(&s).map_err(|e| {
+            YourCoinError::ConfigError(format!(
+                "{}: invalid TOML or configuration field at byte {}",
+                path.as_ref().display(),
+                e.span().map_or(0, |span| span.start)
+            ))
+        })?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -216,45 +268,23 @@ impl Config {
             return Err(YourCoinError::InvalidTx("bad gov command".into()));
         }
         let value = parts[1];
+        let mut next = self.clone();
+        let invalid_int = |_| YourCoinError::InvalidTx("invalid int".into());
         match parts[0] {
-            "set_min_fee" => {
-                let v: u64 = value
-                    .parse()
-                    .map_err(|_| YourCoinError::InvalidTx("invalid int".into()))?;
-                if v > MAX_MIN_FEE {
-                    return Err(YourCoinError::ConfigError("min_fee too large".into()));
-                }
-                self.min_fee = v;
-            }
-            "set_block_time_secs" => {
-                self.block_time_secs = value
-                    .parse()
-                    .map_err(|_| YourCoinError::InvalidTx("invalid int".into()))?;
-            }
-            "set_max_block_size" => {
-                let v: usize = value
-                    .parse()
-                    .map_err(|_| YourCoinError::InvalidTx("invalid int".into()))?;
-                if v > MAX_BLOCK_SIZE_LIMIT {
-                    return Err(YourCoinError::ConfigError(
-                        "max_block_size too large".into(),
-                    ));
-                }
-                self.max_block_size = v;
-            }
+            "set_min_fee" => next.min_fee = value.parse().map_err(invalid_int)?,
+            "set_block_time_secs" => next.block_time_secs = value.parse().map_err(invalid_int)?,
+            "set_max_block_size" => next.max_block_size = value.parse().map_err(invalid_int)?,
             "set_vrf_threshold" => {
-                self.vrf_threshold = value
+                next.vrf_threshold = value
                     .parse()
                     .map_err(|_| YourCoinError::InvalidTx("invalid float".into()))?;
             }
-            "set_vrf_win_limit" => {
-                self.vrf_win_limit = value
-                    .parse()
-                    .map_err(|_| YourCoinError::InvalidTx("invalid int".into()))?;
-            }
+            "set_vrf_win_limit" => next.vrf_win_limit = value.parse().map_err(invalid_int)?,
             _ => return Err(YourCoinError::InvalidTx("unknown command".into())),
         }
-        self.validate()
+        next.validate()?;
+        *self = next;
+        Ok(())
     }
 }
 
@@ -265,10 +295,45 @@ mod tests {
     #[test]
     fn test_config_rw() {
         let cfg = Config::default();
-        cfg.save("test_config.toml").unwrap();
-        let cfg2 = Config::load("test_config.toml").unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        cfg.save(file.path()).unwrap();
+        let cfg2 = Config::load(file.path()).unwrap();
         assert_eq!(cfg.chain_name, cfg2.chain_name);
-        std::fs::remove_file("test_config.toml").unwrap();
+    }
+
+    #[test]
+    fn partial_config_preserves_overrides_and_rejects_mistakes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), "rpc_port = 31003").unwrap();
+        let cfg = Config::load(file.path()).unwrap();
+        assert_eq!(cfg.rpc_port, 31003);
+        assert_eq!(cfg.initial_balances, Config::default().initial_balances);
+        for bad in [
+            "rpc_prt = 31003",
+            "rpc_port = 31001",
+            "block_time_secs = 0",
+            "initial_balances = []",
+        ] {
+            fs::write(file.path(), bad).unwrap();
+            assert!(Config::load(file.path()).is_err());
+        }
+    }
+
+    #[test]
+    fn rejected_commands_leave_config_unchanged() {
+        let mut cfg = Config::default();
+        cfg.apply_command("set_min_fee 42").unwrap();
+        let before = toml::to_string(&cfg).unwrap();
+        for cmd in [
+            "set_block_time_secs 0",
+            "set_max_block_size 0",
+            "set_vrf_threshold NaN",
+            "set_vrf_win_limit 0",
+            "set_min_fee 1000000000001",
+        ] {
+            assert!(cfg.apply_command(cmd).is_err());
+            assert_eq!(toml::to_string(&cfg).unwrap(), before);
+        }
     }
 
     #[test]

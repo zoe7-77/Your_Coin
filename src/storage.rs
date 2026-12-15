@@ -31,6 +31,146 @@ impl Storage {
         }
     }
 
+    /// Commit balances and replay counters together so a restart sees one ledger version.
+    pub fn save_accounts(&self, ledger: &crate::Ledger) -> Result<()> {
+        self.commit(ledger, &[], None)
+    }
+
+    fn read_record(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.db
+            .get(key)
+            .map(|v| v.map(|b| b.to_vec()))
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))
+    }
+
+    pub fn certified_block(&self, height: u64) -> Result<Option<Vec<u8>>> {
+        self.read_record(format!("cert/{height}").as_bytes())
+    }
+
+    pub fn receipt(&self, id: &str) -> Result<Option<u64>> {
+        self.read_record(format!("receipt/{id}").as_bytes())?
+            .map(|b| {
+                bincode::deserialize(&b).map_err(|e| YourCoinError::StorageError(e.to_string()))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn vote_state(&self) -> Result<Option<Vec<u8>>> {
+        self.read_record(b"vote-lock")
+    }
+
+    pub(crate) fn save_vote_state(&self, state: &[u8]) -> Result<()> {
+        self.db
+            .insert(b"vote-lock", state)
+            .and_then(|_| self.db.flush())
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_metadata(&self, ledger: &mut crate::Ledger) -> Result<()> {
+        if let Some(bytes) = self.read_record(b"chain-meta")? {
+            (
+                ledger.chain,
+                ledger.last_active,
+                ledger.last_checked,
+                ledger.recycled,
+            ) = bincode::deserialize(&bytes)
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+            if ledger.last_active.len() != ledger.balances.len() {
+                return Err(YourCoinError::StorageError(
+                    "invalid activity snapshot".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit(
+        &self,
+        ledger: &crate::Ledger,
+        txs: &[crate::Tx],
+        certificate: Option<&[u8]>,
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let nonces: Vec<_> = ledger
+            .nonces
+            .iter()
+            .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        if ledger.balances.len() != nonces.len() {
+            return Err(YourCoinError::StorageError("account count mismatch".into()));
+        }
+        let mut batch = sled::Batch::default();
+        if let Some(bytes) = certificate {
+            batch.insert(format!("cert/{}", ledger.current_round).as_bytes(), bytes);
+            batch.remove(b"vote-lock");
+        }
+        batch.insert(
+            b"chain-meta",
+            bincode::serialize(&(
+                &ledger.chain,
+                &ledger.last_active,
+                ledger.last_checked,
+                &ledger.recycled,
+            ))
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
+        );
+        for tx in txs {
+            if let crate::Tx::Transfer(t) = tx {
+                let id = hex::encode(Sha256::digest(&t.sig));
+                batch.insert(
+                    format!("receipt/{id}").as_bytes(),
+                    ledger.current_round.to_le_bytes().to_vec(),
+                );
+            }
+        }
+        batch.insert(
+            b"stakes",
+            bincode::serialize(&(&ledger.stakes, ledger.current_round))
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
+        );
+        batch.insert(
+            b"governance",
+            bincode::serialize(&ledger.governance)
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
+        );
+        for (key, values) in [("balances", &ledger.balances), ("nonces", &nonces)] {
+            let bytes = bincode::serialize(values)
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+            batch.insert(key.as_bytes(), bytes);
+        }
+        self.db
+            .apply_batch(batch)
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+        self.db
+            .flush()
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+        Ok(())
+    }
+
+    pub(crate) fn load_stakes(&self) -> Result<Option<(Vec<u64>, u64)>> {
+        self.db
+            .get("stakes")
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?
+            .map(|bytes| {
+                bincode::deserialize(&bytes).map_err(|e| YourCoinError::StorageError(e.to_string()))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn load_governance(&self) -> Result<crate::ledger::Governance> {
+        match self
+            .db
+            .get("governance")
+            .map_err(|e| YourCoinError::StorageError(e.to_string()))?
+        {
+            Some(bytes) => {
+                bincode::deserialize(&bytes).map_err(|e| YourCoinError::StorageError(e.to_string()))
+            }
+            None => Ok(Default::default()),
+        }
+    }
+
     pub fn save_balances(&self, balances: &[u64]) -> Result<()> {
         let bytes =
             bincode::serialize(balances).map_err(|e| YourCoinError::StorageError(e.to_string()))?;

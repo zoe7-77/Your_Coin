@@ -55,13 +55,14 @@ fn t(msg: Msg) -> &'static str {
     }
 }
 
-use tokio::sync::oneshot;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 pub fn run_wallet_gui(
     ledger: Arc<RwLock<Ledger>>,
     tx_pool: Arc<Mutex<VecDeque<Tx>>>,
     config: Arc<Config>,
-    key_sender: oneshot::Sender<BlsKeypair>,
+    key_sender: Option<watch::Sender<Option<BlsKeypair>>>,
 ) -> Result<()> {
     let app = GuiMain::new(ledger, tx_pool, config, key_sender);
     let options = NativeOptions::default();
@@ -75,6 +76,9 @@ pub fn run_wallet_gui(
 }
 
 struct KeySetup {
+    reveal: bool,
+    generated: bool,
+    saved: bool,
     input: String,
     status: UiStatus,
 }
@@ -83,6 +87,9 @@ impl KeySetup {
     fn new() -> Self {
         Self {
             input: String::new(),
+            reveal: false,
+            generated: false,
+            saved: false,
             status: UiStatus::Idle,
         }
     }
@@ -96,13 +103,25 @@ impl KeySetup {
                 "Enter BLS secret key hex ({} bytes) or generate a new one:",
                 SECRET_KEY_LEN
             ));
-            ui.text_edit_singleline(&mut self.input);
+            let mut field = egui::TextEdit::singleline(&mut self.input)
+                .password(!self.reveal)
+                .show(ui);
+            field.state.clear_undoer();
+            field.state.store(ctx, field.response.id);
+            ui.checkbox(&mut self.reveal, "Show private key");
+            if self.generated {
+                ui.checkbox(&mut self.saved, "I saved my new private key securely");
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Generate").clicked() {
                     match BlsKeypair::generate() {
                         Ok(kp) => {
-                            self.input = hex::encode(kp.secret_bytes());
+                            self.input.zeroize();
+                            self.input = hex::encode(&*zeroize::Zeroizing::new(kp.secret_bytes()));
+                            self.generated = true;
+                            self.saved = false;
+                            self.reveal = false;
                             self.status =
                                 UiStatus::Info("Generated new key, please save it".into());
                         }
@@ -111,9 +130,12 @@ impl KeySetup {
                         }
                     }
                 }
-                if ui.button("Continue").clicked() {
+                if ui
+                    .add_enabled(!self.generated || self.saved, egui::Button::new("Continue"))
+                    .clicked()
+                {
                     let trimmed = self.input.trim();
-                    match hex::decode(trimmed) {
+                    match hex::decode(trimmed).map(zeroize::Zeroizing::new) {
                         Ok(bytes) if bytes.len() == SECRET_KEY_LEN => {
                             match BlsKeypair::from_bytes(&bytes) {
                                 Ok(kp) => result = Some(kp),
@@ -246,7 +268,7 @@ impl WalletApp {
             Ok(l) => l,
             Err(_) => return 0,
         };
-        ledger.balances[idx]
+        ledger.balances.get(idx).copied().unwrap_or(0)
     }
 
     fn parse_transfer_inputs(&self) -> core::result::Result<(usize, u64), Msg> {
@@ -271,6 +293,12 @@ impl WalletApp {
             .amt_input
             .parse::<u64>()
             .map_err(|_| Msg::AmountError)?;
+        if amt == 0 {
+            return Err(Msg::AmountError);
+        }
+        if Some(to) == self.my_index() {
+            return Err(Msg::InvalidAccount);
+        }
         Ok((to, amt))
     }
 
@@ -297,7 +325,7 @@ impl WalletApp {
                     return;
                 }
             };
-            if ledger.balances[my_idx] < amt {
+            if ledger.balances.get(my_idx).copied().unwrap_or(0) < amt {
                 (
                     false,
                     0,
@@ -328,19 +356,7 @@ impl WalletApp {
                 };
                 let mut tmp = ledger.clone();
                 drop(ledger);
-                let new_from = tmp.balances[my_idx] - amt;
-                let new_to = if to < tmp.balances.len() {
-                    tmp.balances[to]
-                        .checked_add(amt)
-                        .ok_or(YourCoinError::Overflow)
-                        .unwrap_or_else(|e| {
-                            self.status = UiStatus::Error(format!("{e:?}"));
-                            0
-                        })
-                } else {
-                    amt
-                };
-                if let Err(e) = tmp.batch_update(&[my_idx, to], &[new_from, new_to]) {
+                if let Err(e) = tmp.transfer(my_idx, to, amt) {
                     self.status = UiStatus::Error(format!("状态更新失败: {e}"));
                     return;
                 }
@@ -471,19 +487,40 @@ enum GuiState {
 }
 
 struct GuiMain {
+    last_activity: Instant,
     state: GuiState,
     ledger: Arc<RwLock<Ledger>>,
     tx_pool: Arc<Mutex<VecDeque<Tx>>>,
     config: Arc<Config>,
-    key_sender: Option<oneshot::Sender<BlsKeypair>>,
+    key_sender: Option<watch::Sender<Option<BlsKeypair>>>,
 }
 
 impl GuiMain {
+    fn expire_session(&mut self, timeout: Duration) -> bool {
+        let sensitive = match &self.state {
+            GuiState::Key(setup) => !setup.input.is_empty(),
+            GuiState::Wallet(_) => true,
+        };
+        if sensitive && self.last_activity.elapsed() >= timeout {
+            self.lock();
+            return true;
+        }
+        false
+    }
+
+    fn lock(&mut self) {
+        if let Some(sender) = &self.key_sender {
+            sender.send_replace(None);
+        }
+        self.state = GuiState::Key(KeySetup::new());
+        self.last_activity = Instant::now();
+    }
+
     fn new(
         ledger: Arc<RwLock<Ledger>>,
         tx_pool: Arc<Mutex<VecDeque<Tx>>>,
         config: Arc<Config>,
-        key_sender: oneshot::Sender<BlsKeypair>,
+        key_sender: Option<watch::Sender<Option<BlsKeypair>>>,
     ) -> Self {
         let state = GuiState::Key(KeySetup::new());
         Self {
@@ -491,18 +528,31 @@ impl GuiMain {
             ledger,
             tx_pool,
             config,
-            key_sender: Some(key_sender),
+            key_sender,
+            last_activity: Instant::now(),
         }
     }
 }
 
 impl eframe::App for GuiMain {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let timeout = Duration::from_secs(self.config.auto_lock_secs);
+        if self.expire_session(timeout) {
+            ctx.request_repaint();
+            return;
+        }
+        if ctx.input(|i| !i.events.is_empty()) {
+            self.last_activity = Instant::now();
+        }
+        if self.last_activity.elapsed() < timeout {
+            ctx.request_repaint_after(timeout.saturating_sub(self.last_activity.elapsed()));
+        }
+        let mut lock = false;
         match &mut self.state {
             GuiState::Key(setup) => {
                 if let Some(kp) = setup.update(ctx) {
-                    if let Some(sender) = self.key_sender.take() {
-                        let _ = sender.send(kp.clone());
+                    if let Some(sender) = &self.key_sender {
+                        sender.send_replace(Some(kp.clone()));
                     }
                     self.state = GuiState::Wallet(Box::new(WalletApp::new(
                         self.ledger.clone(),
@@ -512,7 +562,45 @@ impl eframe::App for GuiMain {
                     )));
                 }
             }
-            GuiState::Wallet(app) => app.update(ctx, frame),
+            GuiState::Wallet(app) => {
+                egui::TopBottomPanel::top("session").show(ctx, |ui| {
+                    lock = ui.button("Lock wallet").clicked();
+                });
+                if !lock {
+                    app.update(ctx, frame);
+                }
+            }
         }
+        if lock {
+            self.lock();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_lock_clears_signer_and_import_field() {
+        let config = Arc::new(Config::default());
+        let ledger = Arc::new(RwLock::new(Ledger::new(vec![100], &config).unwrap()));
+        let pool = Arc::new(Mutex::new(VecDeque::new()));
+        let key = BlsKeypair::generate().unwrap();
+        let (sender, receiver) = watch::channel(Some(key.clone()));
+        let mut app = GuiMain::new(ledger.clone(), pool.clone(), config.clone(), Some(sender));
+        app.state = GuiState::Wallet(Box::new(WalletApp::new(ledger, pool, key, config)));
+        assert!(!app.expire_session(Duration::from_secs(60)));
+        assert!(app.expire_session(Duration::ZERO));
+        assert!(receiver.borrow().is_none());
+        let GuiState::Key(setup) = &mut app.state else {
+            panic!("unlocked")
+        };
+        setup.input.push_str("temporary");
+        setup.reveal = true;
+        assert!(app.expire_session(Duration::ZERO));
+        assert!(
+            matches!(&app.state, GuiState::Key(setup) if setup.input.is_empty() && !setup.reveal)
+        );
     }
 }

@@ -33,12 +33,13 @@ pub struct LedgerParams {
 
 impl LedgerParams {
     pub fn load_from_file<P: AsRef<std::path::Path>>(path: P, expected_hash: &str) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(&bytes, expected_hash)
+    }
+
+    fn from_bytes(bytes: &[u8], expected_hash: &str) -> Result<Self> {
         use ark_serialize::CanonicalDeserialize;
         use sha2::{Digest, Sha256};
-        use std::io::Read;
-        let mut file = std::fs::File::open(&path)?;
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
         let actual = Sha256::digest(&bytes);
         let actual_hex = hex::encode(actual);
         if !expected_hash.is_empty() && actual_hex != expected_hash {
@@ -66,7 +67,24 @@ impl LedgerParams {
     }
 }
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Governance {
+    pub epoch: u64,
+    pub pending: std::collections::BTreeMap<String, std::collections::BTreeSet<Vec<u8>>>,
+    // Only persist governed settings, never the node's local credentials.
+    pub(crate) commands: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct ChainState {
+    pub tip: [u8; 32],
+    pub slot: u64,
+    pub wins: std::collections::BTreeMap<usize, usize>,
+}
+
 pub struct Ledger {
+    pub chain: ChainState,
+    pub governance: Governance,
     pub balances: Vec<u64>,                // 所有账户余额数组
     pub stakes: Vec<u64>,                  // staking balances
     pub nonces: Vec<AtomicU64>,            // 各账户nonce
@@ -103,6 +121,8 @@ pub struct Ledger {
 impl Clone for Ledger {
     fn clone(&self) -> Self {
         Self {
+            chain: self.chain.clone(),
+            governance: self.governance.clone(),
             balances: self.balances.clone(),
             stakes: self.stakes.clone(),
             nonces: self
@@ -320,7 +340,21 @@ impl Ledger {
         Ok(())
     }
 
-    fn ensure_idx(&self, _idx: usize) -> Result<()> {
+    fn ensure_idx(&self, idx: usize) -> Result<()> {
+        if idx >= self.balances.len() {
+            return Err(YourCoinError::InvalidAccount);
+        }
+        Ok(())
+    }
+
+    fn ensure_capacity(&self, idx: usize) -> Result<()> {
+        let domain = idx
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
+            .ok_or(YourCoinError::InvalidAccount)?;
+        if domain.max(2) > self.params.domain_size {
+            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        }
         Ok(())
     }
 
@@ -400,17 +434,20 @@ impl Ledger {
     }
     /// 新建账本（创世），用初始余额数组
     pub fn new(balances: Vec<u64>, cfg: &crate::config::Config) -> Result<Self> {
-        Self::new_with_store(balances, None, cfg)
+        Self::from_accounts(balances, None, cfg)
     }
 
     /// 新建账本，若提供存储则优先从存储加载余额
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_with_store(
         balances: Vec<u64>,
         store: Option<&crate::storage::Storage>,
         cfg: &crate::config::Config,
     ) -> Result<Self> {
+        let mut restored = false;
         let balances = if let Some(s) = store {
             if let Some(bs) = s.load_balances()? {
+                restored = true;
                 bs
             } else {
                 balances
@@ -423,8 +460,41 @@ impl Ledger {
         } else {
             None
         };
+        let mut ledger = Self::from_accounts(balances, nonces_from_store, cfg)?;
+        if !restored {
+            for &(idx, amount) in &cfg.initial_stakes {
+                ledger.stake(idx, amount)?;
+            }
+        }
+        if let Some(store) = store {
+            if let Some((stakes, round)) = store.load_stakes()? {
+                if stakes.len() != ledger.balances.len() {
+                    return Err(YourCoinError::StorageError("stake count mismatch".into()));
+                }
+                ledger.total_supply = Self::calc_total_supply(&ledger.balances, &stakes)?;
+                ledger.stakes = stakes;
+                ledger.current_round = round;
+            }
+            store.restore_metadata(&mut ledger)?;
+            ledger.governance = store.load_governance()?;
+            for cmd in ledger.governance.commands.values() {
+                ledger.config.apply_command(cmd)?;
+            }
+        }
+        Ok(ledger)
+    }
+
+    fn from_accounts(
+        balances: Vec<u64>,
+        nonces_from_store: Option<Vec<u64>>,
+        cfg: &crate::Config,
+    ) -> Result<Self> {
         // 初始化参数
         let n = balances.len().next_power_of_two().max(2); // KZG需要至少2个点
+        #[cfg(target_arch = "wasm32")]
+        let params =
+            LedgerParams::from_bytes(include_bytes!("../kzg_params.bin"), &cfg.kzg_params_hash)?;
+        #[cfg(not(target_arch = "wasm32"))]
         let params = LedgerParams::load_from_file(&cfg.kzg_params_path, &cfg.kzg_params_hash)?;
         if n > params.domain_size {
             return Err(YourCoinError::ConfigError("kzg params too small".into()));
@@ -450,6 +520,9 @@ impl Ledger {
         let stakes = vec![0u64; len];
         let total_supply = Self::calc_total_supply(&balances, &stakes)?;
         let nonces = if let Some(ns) = nonces_from_store {
+            if ns.len() != len {
+                return Err(YourCoinError::StorageError("account count mismatch".into()));
+            }
             ns.into_iter().map(AtomicU64::new).collect()
         } else {
             (0..len).map(|_| AtomicU64::new(0)).collect()
@@ -457,6 +530,8 @@ impl Ledger {
         let last_active = vec![0u64; len];
         let recycled = Vec::new();
         Ok(Self {
+            chain: ChainState::default(),
+            governance: Governance::default(),
             balances,
             stakes,
             nonces,
@@ -510,19 +585,14 @@ impl Ledger {
     /// 更新某账户余额，并重新计算commitment
     pub fn update_balance(&mut self, idx: usize, new_balance: u64) -> Result<()> {
         self.lazy_recycle_accounts_dynamic()?;
-        self.ensure_idx(idx)?;
-
-        let new_len = self.balances.len().max(idx + 1);
-        let new_domain = new_len.next_power_of_two().max(2);
-        if new_domain > self.params.domain_size {
-            return Err(YourCoinError::ConfigError("kzg params too small".into()));
-        }
+        self.ensure_capacity(idx)?;
 
         let old = if idx < self.balances.len() {
             self.balances[idx]
         } else {
             0
         };
+        self.adjust_total(old, new_balance)?;
         if idx >= self.balances.len() {
             self.balances.resize(idx + 1, 0);
             self.stakes.resize(idx + 1, 0);
@@ -530,7 +600,6 @@ impl Ledger {
             self.last_active.resize(idx + 1, self.current_round);
         }
         self.balances[idx] = new_balance;
-        self.adjust_total(old, new_balance)?;
         self.touch(idx);
         self.update_commitment_for_idx(idx, old)?;
         self.maybe_assert_total()
@@ -539,14 +608,11 @@ impl Ledger {
     /// Transfer coins from the genesis pool to an existing account
     pub fn transfer_from_genesis(&mut self, to_idx: usize, amt: u64) -> Result<()> {
         self.lazy_recycle_accounts_dynamic()?;
-        self.ensure_idx(to_idx)?;
+        self.ensure_capacity(to_idx)?;
 
-        let new_len = self.balances.len().max(to_idx + 1);
-        let new_domain = new_len.next_power_of_two().max(2);
-        if new_domain > self.params.domain_size {
-            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        if to_idx == Self::GENESIS_INDEX {
+            return Ok(());
         }
-
         let old_genesis = self.balances[Self::GENESIS_INDEX];
         let new_genesis = old_genesis
             .checked_sub(amt)
@@ -584,7 +650,7 @@ impl Ledger {
         } else {
             self.balances.len()
         };
-        self.ensure_idx(idx)?;
+        self.ensure_capacity(idx)?;
         self.transfer_from_genesis(idx, amt)?;
         if idx >= self.last_active.len() {
             self.last_active.resize(idx + 1, self.current_round);
@@ -600,8 +666,8 @@ impl Ledger {
             .checked_add(amt)
             .ok_or(YourCoinError::Overflow)?;
         let old = self.balances[Self::GENESIS_INDEX];
-        self.balances[Self::GENESIS_INDEX] = new_bal;
         self.increase_total(amt)?;
+        self.balances[Self::GENESIS_INDEX] = new_bal;
         self.touch(Self::GENESIS_INDEX);
         self.update_commitment_for_idx(Self::GENESIS_INDEX, old)?;
         self.maybe_assert_total()
@@ -772,28 +838,40 @@ impl Ledger {
     /// 多账户批量更新（如转账），idxs = [a, b]，news = [new_a, new_b]
     #[allow(dead_code)]
     pub fn batch_update(&mut self, idxs: &[usize], news: &[u64]) -> Result<()> {
+        if idxs.len() != news.len() {
+            return Err(YourCoinError::InvalidTx("batch length mismatch".into()));
+        }
+        let Some(&max_idx) = idxs.iter().max() else {
+            return Ok(());
+        };
+        self.ensure_capacity(max_idx)?;
         self.lazy_recycle_accounts_dynamic()?;
 
-        let max_idx = idxs.iter().copied().max().unwrap_or(0);
-        let new_len = self.balances.len().max(max_idx + 1);
-        let new_domain = new_len.next_power_of_two().max(2);
-        if new_domain > self.params.domain_size {
-            return Err(YourCoinError::ConfigError("kzg params too small".into()));
+        // Last value wins for repeated indices. Check the final supply before writing.
+        let updates: std::collections::BTreeMap<_, _> =
+            idxs.iter().copied().zip(news.iter().copied()).collect();
+        let mut total = u128::from(self.total_supply);
+        for (&i, &value) in &updates {
+            total -= u128::from(self.balances.get(i).copied().unwrap_or(0));
+            total += u128::from(value);
         }
-
-        for (&i, &b) in idxs.iter().zip(news.iter()) {
-            self.ensure_idx(i)?;
-            if i >= self.balances.len() {
-                self.balances.resize(i + 1, 0);
-                self.stakes.resize(i + 1, 0);
-                self.nonces.resize_with(i + 1, || AtomicU64::new(0));
-                self.last_active.resize(i + 1, self.current_round);
-            }
-            let old = self.balances.get(i).copied().unwrap_or(0);
-            self.balances[i] = b;
-            self.adjust_total(old, b)?;
+        self.total_supply = total.try_into().map_err(|_| YourCoinError::Overflow)?;
+        if max_idx >= self.balances.len() {
+            self.balances.resize(max_idx + 1, 0);
+            self.stakes.resize(max_idx + 1, 0);
+            self.nonces.resize_with(max_idx + 1, || AtomicU64::new(0));
+            self.last_active.resize(max_idx + 1, self.current_round);
+        }
+        let rebuild = self.balances.len() > self.domain_size;
+        for (i, value) in updates {
+            let old = std::mem::replace(&mut self.balances[i], value);
             self.touch(i);
-            self.update_commitment_for_idx(i, old)?;
+            if !rebuild {
+                self.update_commitment_for_idx(i, old)?;
+            }
+        }
+        if rebuild {
+            self.refresh_params_and_commit()?;
         }
         self.maybe_assert_total()
     }
@@ -802,18 +880,12 @@ impl Ledger {
     pub fn transfer(&mut self, from: usize, to: usize, amt: u64) -> Result<()> {
         self.lazy_recycle_accounts_dynamic()?;
         self.ensure_idx(from)?;
-        self.ensure_idx(to)?;
+        self.ensure_capacity(to)?;
         if self.balances.get(from).copied().unwrap_or(0) < amt {
             return Err(YourCoinError::InsufficientBalance);
         }
         if from == to || amt == 0 {
             return Ok(());
-        }
-
-        let new_len = self.balances.len().max(to + 1);
-        let new_domain = new_len.next_power_of_two().max(2);
-        if new_domain > self.params.domain_size {
-            return Err(YourCoinError::ConfigError("kzg params too small".into()));
         }
 
         let new_from = self.balances[from]
@@ -834,8 +906,13 @@ impl Ledger {
         self.balances[to] = new_to;
         self.touch(from);
         self.touch(to);
-        self.update_commitment_for_idx(from, old_from)?;
-        self.update_commitment_for_idx(to, old_to)?;
+        if self.balances.len() > self.domain_size {
+            // Rebuilding already includes both updated balances.
+            self.refresh_params_and_commit()?;
+        } else {
+            self.update_commitment_for_idx(from, old_from)?;
+            self.update_commitment_for_idx(to, old_to)?;
+        }
         self.maybe_assert_total()
     }
 
@@ -1015,6 +1092,39 @@ mod tests {
         assert_eq!(ledger.recycled.len(), 0);
         assert_eq!(ledger.stakes[1], 100);
         assert_eq!(ledger.balances[Ledger::GENESIS_INDEX], 0);
+    }
+
+    #[test]
+    fn transfer_across_domain_boundary_matches_rebuilt_ledger() {
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(vec![100, 20], &cfg).unwrap();
+        let original = ledger.commitment;
+        ledger.transfer_from_genesis(0, 10).unwrap();
+        assert_eq!(ledger.balances, [100, 20]);
+        assert_eq!(ledger.commitment, original);
+        ledger.transfer(1, 4, 15).unwrap();
+        let rebuilt = Ledger::new(vec![100, 5, 0, 0, 15], &cfg).unwrap();
+        assert_eq!(ledger.commitment, rebuilt.commitment);
+        assert_eq!(ledger.total_supply(), 120);
+        let proof = ledger.gen_witness(4).unwrap();
+        assert!(ledger.verify_witness(4, 15, &proof).unwrap());
+    }
+
+    #[test]
+    fn invalid_updates_preserve_balances_and_commitment() {
+        let (cfg, _tmp) = gen_temp_config();
+        let mut ledger = Ledger::new(vec![1, u64::MAX - 1], &cfg).unwrap();
+        let original = ledger.commitment;
+        assert!(ledger.batch_update(&[0, 1], &[0]).is_err());
+        assert!(ledger.batch_update(&[0, 1], &[2, u64::MAX]).is_err());
+        assert!(ledger.transfer(0, usize::MAX, 1).is_err());
+        assert!(ledger.stake(2, 0).is_err());
+        assert!(ledger.credit_genesis(1).is_err());
+        assert!(ledger.update_balance(0, 2).is_err());
+        assert_eq!(ledger.commitment, original);
+        assert_eq!(ledger.balances, [1, u64::MAX - 1]);
+        ledger.batch_update(&[0, 1], &[2, u64::MAX - 2]).unwrap();
+        assert_eq!(ledger.total_supply(), u64::MAX);
     }
 
     #[test]

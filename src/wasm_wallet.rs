@@ -1,74 +1,158 @@
-use lazy_static::lazy_static;
-use std::sync::Mutex;
+//! In-memory demonstration. No filesystem, node credentials or network state.
+use crate::{BlsKeypair, Config, Ledger, Tx, Witness};
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::*;
 
-use crate::{BlsKeypair, Config, Ledger, Tx, Witness, WitnessCache};
+const SENDER: usize = 1;
 
-lazy_static! {
-    static ref LEDGER: Mutex<Ledger> = {
-        let cfg = Config::try_load("config.toml");
-        let balances: Vec<u64> = cfg.initial_balances.iter().map(|(_, amt)| *amt).collect();
-        Mutex::new(Ledger::new(balances, &cfg).expect("init ledger"))
-    };
-    static ref KEYPAIR: BlsKeypair = BlsKeypair::generate().expect("keygen");
-    static ref CACHE: Mutex<WitnessCache> = Mutex::new(WitnessCache::default());
+struct Wallet {
+    key: BlsKeypair,
+    ledger: Ledger,
+}
+
+thread_local! {
+    static WALLET: RefCell<Option<Wallet>> = const { RefCell::new(None) };
+}
+
+fn with_wallet<T>(f: impl FnOnce(&mut Wallet) -> Result<T, JsError>) -> Result<T, JsError> {
+    WALLET.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let key = BlsKeypair::generate()?;
+            let mut cfg = Config::default();
+            cfg.initial_balances[SENDER].0 = hex::encode(key.public_bytes());
+            let balances = cfg
+                .initial_balances
+                .iter()
+                .map(|(_, value)| *value)
+                .collect();
+            let ledger = Ledger::new(balances, &cfg)?;
+            *slot = Some(Wallet { key, ledger });
+        }
+        f(slot.as_mut().unwrap())
+    })
 }
 
 #[wasm_bindgen]
-pub fn wallet_pubkey() -> String {
-    hex::encode(KEYPAIR.public_bytes())
+pub fn wallet_pubkey() -> Result<String, JsError> {
+    with_wallet(|w| Ok(hex::encode(w.key.public_bytes())))
 }
 
 #[wasm_bindgen]
 pub fn balance_of(idx: usize) -> Result<u64, JsError> {
-    let ledger = LEDGER
-        .lock()
-        .map_err(|_| JsError::new("ledger lock poisoned"))?;
-    Ok(ledger.balances.get(idx).copied().unwrap_or(0))
+    with_wallet(|w| {
+        w.ledger
+            .balances
+            .get(idx)
+            .copied()
+            .ok_or_else(|| JsError::new("Unknown account"))
+    })
 }
 
 #[wasm_bindgen]
 pub fn transfer(to: usize, amt: u64) -> Result<Vec<u8>, JsError> {
-    let from_idx = 0; // demo: use first account
-    let ledger = LEDGER
-        .lock()
-        .map_err(|_| JsError::new("ledger lock poisoned"))?;
-    if ledger.balances.get(from_idx).copied().unwrap_or(0) < amt {
-        return Err(JsError::new("insufficient balance"));
+    with_wallet(|w| {
+        if to == SENDER || to == Ledger::GENESIS_INDEX || amt == 0 {
+            return Err(JsError::new(
+                "Choose another non-genesis account and a positive amount",
+            ));
+        }
+        let ledger = &w.ledger;
+        let nonce = ledger.nonces[SENDER].load(Ordering::SeqCst);
+        let input = Witness::from_proof(&ledger.gen_witness(SENDER)?, SENDER)?.to_bytes()?;
+        let mut next = ledger.clone();
+        next.transfer(SENDER, to, amt)?;
+        let from_proof = Witness::from_proof(&next.gen_witness(SENDER)?, SENDER)?;
+        let to_proof = Witness::from_proof(&next.gen_witness(to)?, to)?;
+        let tx = Tx::new(SENDER, to, amt, nonce, input, from_proof, to_proof, &w.key)?;
+        tx.verify(ledger)?;
+        let bytes = bincode::serialize(&tx)?;
+        next.nonces[SENDER].fetch_add(1, Ordering::SeqCst);
+        w.ledger = next;
+        Ok(bytes)
+    })
+}
+
+/// A real account is never backed by the demo's generated key.
+#[wasm_bindgen]
+pub struct NodeWallet {
+    key: BlsKeypair,
+}
+
+#[derive(serde::Deserialize)]
+struct Snapshot {
+    balances: Vec<u64>,
+    accounts: Vec<String>,
+    nonces: Vec<u64>,
+    commitment: String,
+    kzg_hash: String,
+}
+
+#[wasm_bindgen]
+impl NodeWallet {
+    #[wasm_bindgen(constructor)]
+    pub fn new(secret: &str) -> Result<NodeWallet, JsError> {
+        let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(secret.trim(), bytes.as_mut())
+            .map_err(|_| JsError::new("私钥应为 64 位十六进制字符"))?;
+        Ok(Self {
+            key: BlsKeypair::from_bytes(&*bytes)?,
+        })
     }
-    let (nonce, pi_in) = {
-        let mut cache = CACHE
-            .lock()
-            .map_err(|_| JsError::new("cache lock poisoned"))?;
-        let nonce = ledger.nonces[from_idx].load(std::sync::atomic::Ordering::SeqCst);
-        let w = cache
-            .get(&ledger, from_idx)
-            .map_err(|e| JsError::new(&e.to_string()))?
-            .to_bytes();
-        (nonce, w)
-    };
-    let mut tmp = ledger.clone();
-    let new_from = tmp.balances[from_idx] - amt;
-    let new_to = if to < tmp.balances.len() {
-        tmp.balances[to] + amt
-    } else {
-        amt
-    };
-    tmp.batch_update(&[from_idx, to], &[new_from, new_to])
-        .map_err(|e| JsError::new(&e.to_string()))?;
-    let out_from = Witness::from_proof(
-        &tmp.gen_witness(from_idx)
-            .map_err(|e| JsError::new(&e.to_string()))?,
-        from_idx,
-    )
-    .map_err(|e| JsError::new(&e.to_string()))?;
-    let out_to = Witness::from_proof(
-        &tmp.gen_witness(to)
-            .map_err(|e| JsError::new(&e.to_string()))?,
-        to,
-    )
-    .map_err(|e| JsError::new(&e.to_string()))?;
-    let tx = Tx::new(from_idx, to, amt, nonce, pi_in, out_from, out_to, &KEYPAIR)
-        .map_err(|e| JsError::new(&e.to_string()))?;
-    Ok(bincode::serialize(&tx).map_err(|e| JsError::new(&e.to_string()))?)
+
+    pub fn public_key(&self) -> String {
+        hex::encode(self.key.public_bytes())
+    }
+
+    // Parse the original JSON in Rust to preserve the exact 64-bit balance and nonce.
+    pub fn sign(&self, json: &str, from: usize, to: usize, amount: u64) -> Result<String, JsError> {
+        use ark_serialize::CanonicalSerialize;
+        let s: Snapshot = serde_json::from_str(json)?;
+        let mut cfg = Config::default();
+        if s.kzg_hash != cfg.kzg_params_hash
+            || s.balances.len() != s.nonces.len()
+            || from == 0
+            || from >= s.balances.len()
+            || from == to
+            || to == 0
+            || to >= s.balances.len()
+            || amount == 0
+            || s.accounts.get(from).map(String::as_str) != Some(self.public_key().as_str())
+        {
+            return Err(JsError::new("账户、金额或节点参数不匹配"));
+        }
+        cfg.initial_balances = s
+            .accounts
+            .into_iter()
+            .zip(s.balances.iter().copied())
+            .collect();
+        let ledger = Ledger::new(s.balances, &cfg)?;
+        let mut root = Vec::new();
+        ledger
+            .commitment
+            .serialize_uncompressed(&mut root)
+            .map_err(|_| JsError::new("承诺编码失败"))?;
+        if hex::encode(root) != s.commitment {
+            return Err(JsError::new("节点余额与承诺不一致"));
+        }
+        let nonce = s.nonces[from];
+        ledger.nonces[from].store(nonce, Ordering::SeqCst);
+        let input = Witness::from_proof(&ledger.gen_witness(from)?, from)?.to_bytes()?;
+        let mut next = ledger.clone();
+        next.transfer(from, to, amount)?;
+        let tx = Tx::new(
+            from,
+            to,
+            amount,
+            nonce,
+            input,
+            Witness::from_proof(&next.gen_witness(from)?, from)?,
+            Witness::from_proof(&next.gen_witness(to)?, to)?,
+            &self.key,
+        )?;
+        tx.verify(&ledger)?;
+        let Tx::Transfer(t) = tx else { unreachable!() };
+        Ok(serde_json::to_string(&t)?)
+    }
 }

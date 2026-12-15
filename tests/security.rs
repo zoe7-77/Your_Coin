@@ -96,3 +96,23 @@ fn test_duplicate_signer_indices() {
     // Duplicate signer indices when verifying
     assert!(!agg.verify(&[k1.public, k1.public], msg, your_coin::bls::DST_TX_SIG));
 }
+
+#[test]
+fn encrypted_wallet_requires_password_and_private_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet");
+    let key = BlsKeypair::generate().unwrap();
+    key.save_to_encrypted_file(&path, "test passphrase")
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(BlsKeypair::load_from_encrypted_file(&path, "wrong").is_err());
+    let loaded = BlsKeypair::load_from_encrypted_file(&path, "test passphrase").unwrap();
+    assert_eq!(loaded.public_bytes(), key.public_bytes());
+}

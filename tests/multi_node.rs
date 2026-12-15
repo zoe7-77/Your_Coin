@@ -1,3 +1,4 @@
+use futures::StreamExt;
 use libp2p::multiaddr::Multiaddr;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -32,14 +33,33 @@ async fn test_multi_node_ping() {
     let addr2: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base + 2).parse().unwrap();
 
     let params = GossipParams::default();
-    let mut n0 = P2PNode::new(addr0.clone(), false, params).await.unwrap();
-    let mut n1 = P2PNode::new(addr1.clone(), false, params).await.unwrap();
-    let mut n2 = P2PNode::new(addr2.clone(), false, params).await.unwrap();
+    let mut n0 = P2PNode::ephemeral(addr0.clone(), params).unwrap();
+    let mut n1 = P2PNode::ephemeral(addr1.clone(), params).unwrap();
+    let mut n2 = P2PNode::ephemeral(addr2.clone(), params).unwrap();
 
     n0.dial(addr1.clone()).unwrap();
     n0.dial(addr2.clone()).unwrap();
-    n1.dial(addr0.clone()).unwrap();
-    n2.dial(addr0.clone()).unwrap();
+    // Poll all swarms until the publisher has both subscriptions. Two simultaneous
+    // dials for one pair can close the redundant connection during publication.
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while n0
+            .swarm
+            .behaviour()
+            .gossipsub
+            .all_peers()
+            .filter(|(_, topics)| topics.contains(&&n0.topic.hash()))
+            .count()
+            < 2
+        {
+            tokio::select! {
+                _ = n0.swarm.next() => {},
+                _ = n1.swarm.next() => {},
+                _ = n2.swarm.next() => {},
+            }
+        }
+    })
+    .await
+    .expect("two subscribers");
 
     let (tx0, rx0) = mpsc::unbounded_channel();
     let (tx1, rx1) = mpsc::unbounded_channel();
@@ -51,7 +71,6 @@ async fn test_multi_node_ping() {
     let h1 = tokio::spawn(run_node(n1, rx1, c1.clone()));
     let h2 = tokio::spawn(run_node(n2, rx2, c1));
 
-    sleep(Duration::from_secs(1)).await;
     tx0.send(P2PMessage::Ping).unwrap();
     sleep(Duration::from_secs(2)).await;
 

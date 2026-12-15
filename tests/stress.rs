@@ -14,7 +14,7 @@ async fn run_node(
 ) {
     node.run_loop(
         move |msg, _| {
-            if matches!(msg, P2PMessage::Ping) {
+            if matches!(msg, P2PMessage::NewTx(_)) {
                 counter.fetch_add(1, Ordering::SeqCst);
             }
         },
@@ -33,7 +33,7 @@ async fn stress_gossip() {
     let params = GossipParams::default();
     for i in 0..3 {
         let addr: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base + i).parse().unwrap();
-        let mut node = P2PNode::new(addr.clone(), false, params).await.unwrap();
+        let mut node = P2PNode::ephemeral(addr.clone(), params).unwrap();
         for j in 0..i {
             let d: Multiaddr = format!("/ip4/127.0.0.1/tcp/{}", base + j).parse().unwrap();
             node.dial(d).unwrap();
@@ -45,9 +45,11 @@ async fn stress_gossip() {
         senders.push(tx);
     }
     sleep(Duration::from_secs(1)).await;
-    for _ in 0..20 {
-        for tx in &senders {
-            let _ = tx.send(P2PMessage::Ping);
+    // Gossipsub deduplicates by payload hash. Send 60 distinct messages.
+    for sequence in 0..20 {
+        for (sender, tx) in senders.iter().enumerate() {
+            tx.send(P2PMessage::NewTx(vec![sender as u8, sequence]))
+                .unwrap();
         }
     }
     sleep(Duration::from_secs(3)).await;

@@ -31,13 +31,15 @@ pub enum P2PMessage {
     AggSig(Vec<u8>),   // 聚合BLS签名
     Ping,
     Pong,
+    Sync(u64),
+    Consensus(Vec<u8>),
 }
 
 #[derive(Debug, Clone)]
 pub struct ChainProtocol;
 impl AsRef<str> for ChainProtocol {
     fn as_ref(&self) -> &str {
-        "/yourcoin/chain/1.0"
+        "/yourcoin/chain/2.0"
     }
 }
 
@@ -193,6 +195,7 @@ pub struct P2PNode {
     #[allow(dead_code)]
     mdns: Option<Mdns>,
     known_addrs: Vec<Multiaddr>,
+    outbound: HashMap<PeerId, Multiaddr>,
     msg_stats: HashMap<PeerId, (u32, Instant)>,
     pending_reconnects: Vec<(Multiaddr, Instant)>,
     reconnect_interval: Duration,
@@ -219,6 +222,25 @@ impl P2PNode {
                 k
             }
         };
+        Self::with_identity(listen_addr, use_mdns, gossip, id_keys)
+    }
+
+    /// Create an independent peer without reading or persisting a node key.
+    pub fn ephemeral(listen_addr: Multiaddr, gossip: GossipParams) -> io::Result<Self> {
+        Self::with_identity(
+            listen_addr,
+            false,
+            gossip,
+            identity::Keypair::generate_ed25519(),
+        )
+    }
+
+    fn with_identity(
+        listen_addr: Multiaddr,
+        use_mdns: bool,
+        gossip: GossipParams,
+        id_keys: identity::Keypair,
+    ) -> io::Result<Self> {
         let peer_id = PeerId::from(id_keys.public());
         println!("[P2P] PeerId: {}", peer_id);
 
@@ -248,6 +270,7 @@ impl P2PNode {
 
         // gossipsub for broadcast
         let gossipsub_config = gossipsub::ConfigBuilder::default()
+            .max_transmit_size(MAX_MSG_LEN)
             .heartbeat_interval(gossip.heartbeat)
             .mesh_n(gossip.mesh_n)
             .mesh_n_low(gossip.mesh_n_low)
@@ -263,7 +286,7 @@ impl P2PNode {
             gossipsub_config,
         )
         .map_err(|e| io::Error::other(format!("gossipsub init: {e:?}")))?;
-        let topic = Topic::new("yourcoin-msg");
+        let topic = Topic::new("yourcoin-msg-v2");
         gossipsub
             .subscribe(&topic)
             .map_err(|e| io::Error::other(format!("gossipsub subscribe: {e:?}")))?;
@@ -286,6 +309,7 @@ impl P2PNode {
             .map_err(|e| io::Error::other(format!("transport: {e:?}")))?
             .with_behaviour(|_| behaviour)
             .map_err(|e| io::Error::other(format!("behaviour: {e:?}")))?
+            .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
         swarm
             .listen_on(listen_addr.clone())
@@ -298,6 +322,7 @@ impl P2PNode {
             topic,
             mdns,
             known_addrs: vec![],
+            outbound: HashMap::new(),
             msg_stats: HashMap::new(),
             pending_reconnects: Vec::new(),
             reconnect_interval: Duration::from_secs(5),
@@ -332,6 +357,33 @@ impl P2PNode {
                 .behaviour_mut()
                 .request_response
                 .send_request(&peer, msg.clone());
+        }
+    }
+
+    pub(crate) fn note_connected(&mut self, peer: PeerId, endpoint: &libp2p::core::ConnectedPoint) {
+        if let libp2p::core::ConnectedPoint::Dialer { address, .. } = endpoint {
+            self.outbound.insert(peer, address.clone());
+        }
+    }
+
+    pub(crate) fn note_disconnected(&mut self, peer: PeerId) {
+        self.outbound.remove(&peer);
+    }
+
+    pub(crate) fn retry_disconnected(&mut self, boot: &[String]) {
+        let mut addresses = self.known_addrs.clone();
+        for addr in boot.iter().filter_map(|s| s.parse::<Multiaddr>().ok()) {
+            if !addresses.contains(&addr) {
+                addresses.push(addr);
+            }
+        }
+        for addr in addresses {
+            if !self.outbound.values().any(|remote| {
+                remote.as_ref().starts_with(addr.as_ref())
+                    || addr.as_ref().starts_with(remote.as_ref())
+            }) {
+                let _ = self.swarm.dial(addr);
+            }
         }
     }
 
@@ -375,8 +427,11 @@ impl P2PNode {
             }
 
             tokio::select! {
-                cmd = async { if let Some(rx) = &mut cmd_rx { rx.recv().await } else { None } } => {
-                    if let Some(m) = cmd { self.broadcast(m); }
+                cmd = async { cmd_rx.as_mut().unwrap().recv().await }, if cmd_rx.is_some() => {
+                    match cmd {
+                        Some(m) => self.broadcast(m),
+                        None => cmd_rx = None,
+                    }
                 },
                 event = self.swarm.next() => {
                     if let Some(ev) = event {
@@ -414,7 +469,7 @@ impl P2PNode {
                                 println!("[P2P] 连接新节点: {:?}", peer_id);
                                 self.connected_peers.insert(peer_id);
                             }
-                            SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                            SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
                                 println!("[P2P] 断开节点: {:?}", peer_id);
                                 self.connected_peers.remove(&peer_id);
                                 if let Some(addr) = self.known_addrs.last().cloned() {

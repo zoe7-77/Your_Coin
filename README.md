@@ -37,7 +37,7 @@
 
 ### 3. VRF Lottery Consensus
 
-* Algorand-like: VRF lottery locally determines bookkeeping/voting rights—no participant lists, Sybil-resistant.
+* The fixed genesis committee rotates proposers. A VRF proof gates proposal eligibility.
 * 1–2s finality, no PoW, ultra-low energy use, strong decentralization.
 
 ---
@@ -112,6 +112,20 @@
 * `tests/` — Test code
 
 ---
+
+## Development modes
+
+This is an experimental ledger. Use test keys and fresh data directories. The performance targets below are not verified production guarantees.
+
+Local mode runs the wallet or a headless transaction processor. Setting `initial_stakes` disables the local producer. For each validator run `your_coin_bin --validator-public < /protected/validator.hex` with its own 32-byte hex BLS secret. Configure BLS keys in `initial_balances` and compressed `validator_vrf_keys` in stake order. Use the desktop signer or `your_coin_bin --validator-stdin < /protected/validator.hex`. Keep clocks synchronized and use identical genesis settings, independent storage and reachable TCP boot peers.
+
+Protocol v2 requires strictly more than two thirds of distinct validators for prepare and commit. Reconnecting peers replay certified blocks in order. History grows with the chain. Back up old data and start a fresh test network when upgrading from unsigned history. This experimental protocol assumes fewer than one third Byzantine validators and eventual connectivity. It has no formal audit or public WAN benchmark.
+
+Build with `./web/build.sh` and run the node from the repository root. Open `http://127.0.0.1:31002/wallet/` with a trusted node, a private RPC API key and an existing test account. The browser signs locally and checks receipts via same-origin RPC.
+
+Read the governance epoch with authenticated `GET /governance`. Submit a JSON-encoded `GovProposal::for_epoch` to `POST /governance`. Old command-only signatures are incompatible. Voting counts distinct valid genesis keys, with a two-thirds threshold rounded up.
+
+For the in-memory web demo, install the Rust `wasm32-unknown-unknown` target, wasm-bindgen-cli 0.2.100 and a WASM C compiler. Run `./web/build.sh` and serve the `web` directory over local HTTP. Run `python3 web/smoke.py` with Playwright and Chromium for a browser check. Reloading resets the demo. No real transactions are submitted.
 
 ## Quick Start (Rust)
 
@@ -205,8 +219,12 @@ cargo build
 cargo run --bin your_coin_bin
 ```
 
-After launch, the program asks whether to import an existing BLS secret key or press Enter to generate a new one.
-If generating a new key, a 32-byte hex secret will be shown and require confirmation—you must save it, as the key remains only in memory and is not written to `node.key`.
+Use **Generate** in the desktop wallet or enter an existing BLS secret key. Save a newly generated key securely before clicking **Continue**. It is kept in memory.
+
+For local development without a desktop, run `cargo run --locked --bin your_coin_bin -- --headless` from the repository root. This runs RPC, metrics, local transaction processing and the archive without joining multi-node consensus. Stop with Ctrl+C. Check `GET /metrics` on loopback port 9100 and `GET /balance/1` on loopback port 31002 with the `x-api-key` header. The bundled RPC default is for local testing only.
+
+The node requires `config.toml`. Omitted fields inherit defaults. Unknown fields, malformed values and conflicting ports stop startup. Keep private configuration outside version control.
+
 Archive data uses a built-in Kademlia DHT; you can change `archive_listen` address in `config.toml`.
 To connect to other archive nodes, fill in their `Multiaddr` in the `archive_boot_nodes` list.
 
@@ -219,13 +237,10 @@ The `config.kzg_params_path` option points to the KZG trusted setup file; the re
 To regenerate parameters, run:
 
 ```bash
-cargo run --bin gen_params [degree]
+cargo run --locked --bin gen_params -- 64 new_params.bin
 ```
 
-Here, `degree` is optional and controls the supported polynomial degree (max account count).
-Default is 64. For more accounts, use a larger value and distribute the new `kzg_params.bin` and hash to all nodes.
-
-This command uses `OsRng` for secure randomness, prints the SHA-256 hash on completion. Fill this into `config.kzg_params_hash` and sync the new file to all nodes.
+The arguments are the maximum polynomial degree (default 64, minimum 2) and a **new** file path (default `kzg_params.bin`). Existing files are never overwritten. Use a power of two covering the account count. For a new development network, distribute the same file to all nodes and set `kzg_params_path` and `kzg_params_hash` to its path and printed SHA-256. Changing parameters invalidates existing commitments.
 
 ### P2P Network Tuning
 
@@ -315,7 +330,7 @@ cargo test test_end_to_end_transfer_and_archive -- --ignored
 
 ### 3. VRF抽签共识
 
-* 类Algorand，节点本地VRF抽签产生记账/投票权，无需名单、抗女巫。
+* 创世委员会按时间槽轮换提议者，通过绑定的 VRF 公钥验证提议资格。
 * 1\~2秒终局，无需PoW，能耗极低，去中心化强。
 
 
@@ -390,6 +405,47 @@ cargo test test_end_to_end_transfer_and_archive -- --ignored
 * `tests/` —— 测试代码
 
 
+
+## 本地开发与验证
+
+本项目仍是实验性实现。下文中的性能指标和架构目标未经公网压测。请使用测试密钥和独立的数据目录。
+
+### 节点模式
+
+* 默认启动桌面钱包并在本地处理交易。使用 `cargo run --locked --bin your_coin_bin -- --headless` 可在无桌面环境启动本地节点。两种本地模式都不需要验证者密钥。
+* 多节点实验需要在每台机器的 `config.toml` 中设置相同、顺序一致的 `initial_balances` 和 `initial_stakes`，并通过 `boot_nodes` 指定对等节点地址。例如 `initial_stakes = [[1, 10], [2, 10]]` 表示账户 1、2 分别从初始余额中质押 10。请事先将两个账户地址替换为自己控制的压缩 BLS 公钥十六进制串。账户 0 保留给创世池。
+* 每个验证者分别执行 `target/debug/your_coin_bin --validator-public < /protected/validator.hex`。文件只允许节点用户读取，内容是一行 32 字节 BLS 私钥的十六进制编码。将输出的 BLS 公钥填入对应账户，按质押列表顺序设置 `validator_vrf_keys = ["账户1的VRF公钥", "账户2的VRF公钥"]`。每个 VRF 公钥均为 33 字节压缩点的十六进制编码。切勿使用测试脚本中的公开密钥对。
+* 分别配置可达的对端，例如 `boot_nodes = ["/ip4/192.0.2.10/tcp/31001"]`，将示例地址替换为真实对端。只对外开放所需的 P2P 端口。各节点保持时钟同步，使用独立工作目录、数据库和 P2P 身份。桌面导入对应密钥即可参与，锁定后停止参与。服务器使用 `target/debug/your_coin_bin --validator-stdin < /protected/validator.hex`。普通 `--headless` 只用于无质押的本地模式。
+* 协议 v2 使用固定委员会，每人一票。提议者按时间槽轮换，VRF 证明绑定父状态和时间槽。准备和提交均要求严格超过三分之二的独立签名，四节点至少三票。投票前持久化记录，超时不会解除已有锁。不要在多个实例复用签名密钥，也不要回滚投票数据库。
+* 节点会重拨并从下一高度逐块请求历史，验证父状态、提议、提交签名和交易后，再原子写入账本、回执和证书。分区中票数不足的一侧停止提交，重连后可向保有完整历史的节点追块。历史占用随区块数增长。旧版缺少证书，升级前请备份并使用新目录和一致的创世配置建立新测试网。不会自动覆盖相冲突的已确认历史。
+* 安全假设包括拜占庭验证者少于三分之一、投票记录可靠、网络最终恢复通信。当前仅经过本地多节点场景测试，尚无形式化证明、安全审计或公网长时间压测。
+
+### 治理
+
+本机 RPC 默认端口为 31002。以下请求都需要 `x-api-key` 请求头。
+
+* `GET /governance` 返回当前治理轮次 `epoch` 和已通过的命令。治理轮次独立于出块轮次。
+* 使用 `GovProposal::for_epoch(账户索引, epoch, 命令, &密钥对)` 在本地签名，再将序列化后的 JSON 提交至 `POST /governance`。请求体包含 `proposer`、`epoch`、`cmd`、`sig`，不包含私钥。成功响应表示已进入交易池。
+* 选民为初始账户中有效且唯一的 BLS 公钥。每个公钥对同一命令计一次，达到向上取整的三分之二后执行，轮次递增并清空上一轮待决票。旧版只签署命令的选票需要重新签名。可用 `set_block_time_secs 3` 测试。
+
+### 钱包与浏览器
+
+桌面私钥默认隐藏。生成新密钥后请安全备份并确认，再点击 **Continue**。**Lock wallet** 或 `auto_lock_secs` 秒无操作会清空当前会话。默认是 60 秒。钱包不会自动保存私钥。
+
+**连接节点**。在项目根目录执行下面的构建和启动命令，访问 `http://127.0.0.1:31002/wallet/`。先在 `config.toml` 设置独立的随机 `rpc_api_key`，并在首次初始化时配置自己持有的测试账户公钥。页面输入 API 密钥和该账户私钥，浏览器核对账户状态承诺、构建见证并本地签名，提交后按交易 ID 查询回执。60 秒无操作自动锁定。页面代码由节点提供，仅可使用可信节点。远程使用时通过 SSH 隧道转发回环 RPC 端口，不要直接公开 RPC。
+
+构建需要支持 WASM 的 Clang 和 llvm-ar，或云环境中已配置的 Zig 工具。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.100 --locked
+./web/build.sh
+cargo run --locked --bin your_coin_bin -- --headless
+```
+
+执行 `cargo build --locked` 后，可通过 `python3 web/node_smoke.py` 和 `python3 web/node_smoke.py --validator` 分别测试本地处理和单验证者节点的浏览器转账。
+
+**离线演示**。运行 `python3 -m http.server 3000 --bind 127.0.0.1 --directory web` 后打开首页，临时余额在刷新后重置。用 `python3 web/smoke.py` 执行浏览器自动检查，需要 Python Playwright 和 Chromium。该脚本自行启动临时 HTTP 服务。运行 `cargo test --locked -- --include-ignored` 可执行包括本地多节点和广播测试在内的原生套件。
 
 ## 快速启动（Rust）
 
@@ -486,8 +542,12 @@ cargo build
 cargo run --bin your_coin_bin
 ```
 
-运行后程序会询问是否导入已有 BLS 私钥，或直接回车生成新密钥。
-若生成新密钥，将在终端显示 32 字节十六进制私钥并要求确认已保存，随后密钥只存在于内存中，不再写入 `node.key` 文件。
+在桌面钱包中输入已有的 BLS 私钥，或点击 **Generate** 生成新密钥。密钥只保存在内存中，请先安全备份，再点击 **Continue**。
+
+云端或无桌面环境可在仓库根目录运行 `cargo run --locked --bin your_coin_bin -- --headless`。该模式启动 RPC、监控、本地交易处理和归档，不参与多节点共识。按 Ctrl+C 退出。可在本机 9100 端口请求 `GET /metrics`，在 31002 端口带上 `x-api-key` 请求头查询 `GET /balance/1`。默认 RPC 密钥仅供本地测试。
+
+节点启动需要 `config.toml`。未填写的字段沿用默认值，未知字段、格式错误或端口冲突会阻止启动。请勿将含有私密信息的配置提交到版本库。
+
 归档数据通过内置的 Kademlia DHT 存储，可在 `config.toml` 修改 `archive_listen` 地址。
 若要连接其他归档节点，可在 `archive_boot_nodes` 列表填写对方的 `Multiaddr`。
 
@@ -501,14 +561,10 @@ cargo run --bin your_coin_bin
 如需重新生成参数，可运行：
 
 ```bash
-cargo run --bin gen_params [degree]
+cargo run --locked --bin gen_params -- 64 new_params.bin
 ```
 
-其中 `degree` 可选，用于控制生成的 KZG 参数支持的多项式最大度数，
-默认为 64。若需要支持更多账户，可传入更大的值，并将生成的
-`kzg_params.bin` 与其哈希分发到所有节点。
-
-该命令会使用 `OsRng` 从操作系统获取安全随机性，并在生成完毕后打印文件的 SHA-256 值。请将该值填入 `config.kzg_params_hash`，并将新的 `kzg_params.bin` 同步到所有节点。
+参数依次为多项式最大度数（默认 64，最小 2）和新文件路径（默认 `kzg_params.bin`）。命令不会覆盖已有文件。建议选用不小于账户数的 2 的幂。搭建新开发网络时，向所有节点分发同一文件，在 `config.toml` 中填写 `kzg_params_path` 和命令输出的 SHA-256 值 `kzg_params_hash`。更换参数会使原来的承诺失效。
 
 ### P2P 网络扩展参数
 

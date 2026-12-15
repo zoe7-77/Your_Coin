@@ -61,6 +61,9 @@ impl TransferTx {
         if self.from >= ledger.balances.len() {
             return Err(YourCoinError::InvalidAccount);
         }
+        if self.from == self.to || self.amt == 0 {
+            return Err(YourCoinError::InvalidTx("empty or self transfer".into()));
+        }
         let msg = Self::serialize_for_sign(
             self.from,
             self.to,
@@ -86,20 +89,7 @@ impl TransferTx {
             return Err(YourCoinError::InvalidWitness);
         }
         let mut tmp_ledger = ledger.clone();
-        if tmp_ledger.balances[self.from] < self.amt {
-            return Err(YourCoinError::InsufficientBalance);
-        }
-        let new_from = tmp_ledger.balances[self.from]
-            .checked_sub(self.amt)
-            .ok_or(YourCoinError::Overflow)?;
-        let new_to = if self.to < tmp_ledger.balances.len() {
-            tmp_ledger.balances[self.to]
-                .checked_add(self.amt)
-                .ok_or(YourCoinError::Overflow)?
-        } else {
-            self.amt
-        };
-        tmp_ledger.batch_update(&[self.from, self.to], &[new_from, new_to])?;
+        tmp_ledger.transfer(self.from, self.to, self.amt)?;
         let batch = WitnessBatch::from_bytes(&self.pi_out)?;
         if batch.witnesses.len() != 2 {
             return Err(YourCoinError::InvalidWitness);
@@ -135,16 +125,39 @@ impl TransferTx {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GovProposal {
     pub proposer: usize,
+    pub epoch: u64,
     pub cmd: String,
     pub sig: Vec<u8>,
 }
 
 impl GovProposal {
     pub fn new(proposer: usize, cmd: String, keypair: &BlsKeypair) -> Self {
-        let sig = BlsSignature::sign(&keypair.secret, cmd.as_bytes(), crate::bls::DST_GOV_SIG)
-            .to_bytes()
-            .to_vec();
-        Self { proposer, cmd, sig }
+        Self::for_epoch(proposer, 0, cmd, keypair)
+    }
+
+    fn message(proposer: usize, epoch: u64, cmd: &str) -> Vec<u8> {
+        [
+            (proposer as u64).to_le_bytes().as_slice(),
+            &epoch.to_le_bytes(),
+            cmd.as_bytes(),
+        ]
+        .concat()
+    }
+
+    pub fn for_epoch(proposer: usize, epoch: u64, cmd: String, keypair: &BlsKeypair) -> Self {
+        let sig = BlsSignature::sign(
+            &keypair.secret,
+            &Self::message(proposer, epoch, &cmd),
+            crate::bls::DST_GOV_SIG,
+        )
+        .to_bytes()
+        .to_vec();
+        Self {
+            proposer,
+            epoch,
+            cmd,
+            sig,
+        }
     }
 
     #[allow(dead_code)]
@@ -152,7 +165,11 @@ impl GovProposal {
         let pk =
             BlsKeypair::public_from_bytes(pk_bytes).ok_or(YourCoinError::InvalidBlsSignature)?;
         let sig = BlsSignature::from_bytes(&self.sig).ok_or(YourCoinError::InvalidBlsSignature)?;
-        if !sig.verify(&pk, self.cmd.as_bytes(), crate::bls::DST_GOV_SIG) {
+        if !sig.verify(
+            &pk,
+            &Self::message(self.proposer, self.epoch, &self.cmd),
+            crate::bls::DST_GOV_SIG,
+        ) {
             return Err(YourCoinError::InvalidBlsSignature);
         }
         Ok(())
@@ -187,7 +204,37 @@ impl Tx {
     pub fn verify(&self, ledger: &Ledger) -> Result<()> {
         match self {
             Tx::Transfer(tx) => tx.verify(ledger),
-            Tx::Gov(_) => Err(YourCoinError::InvalidTx("gov verify not supported".into())),
+            Tx::Gov(g) => {
+                if g.proposer >= ledger.balances.len()
+                    || g.epoch != ledger.governance.epoch
+                    || g.epoch == u64::MAX
+                {
+                    return Err(YourCoinError::InvalidTx(
+                        "unknown voter or stale epoch".into(),
+                    ));
+                }
+                if g.cmd.len() > 128
+                    || g.cmd.split_whitespace().collect::<Vec<_>>().join(" ") != g.cmd
+                {
+                    return Err(YourCoinError::InvalidTx("invalid command".into()));
+                }
+                let pk = ledger
+                    .account_pubkey_bytes(g.proposer)
+                    .ok_or(YourCoinError::InvalidAccount)?;
+                g.verify(&pk)?;
+                let voter = BlsKeypair::public_from_bytes(&pk)
+                    .ok_or(YourCoinError::InvalidAccount)?
+                    .to_bytes();
+                if ledger
+                    .governance
+                    .pending
+                    .get(&g.cmd)
+                    .is_some_and(|seen| seen.contains(voter.as_slice()))
+                {
+                    return Err(YourCoinError::InvalidTx("duplicate vote".into()));
+                }
+                ledger.config.clone().apply_command(&g.cmd)
+            }
         }
     }
 }

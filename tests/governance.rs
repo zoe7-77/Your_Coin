@@ -43,12 +43,12 @@ fn gen_temp_config() -> (Config, NamedTempFile) {
 
 #[test]
 fn test_governance_updates_config() {
-    let (cfg, _tmp) = gen_temp_config();
+    let (mut cfg, _tmp) = gen_temp_config();
+    let kp = BlsKeypair::generate().unwrap();
+    cfg.initial_balances = vec![(hex::encode(kp.public_bytes()), 1000)];
     let mut ledger = Ledger::new(vec![1000u64], &cfg).unwrap();
-    let kp = BlsKeypair::generate().expect("test");
     let cmd = "set_min_fee 10".to_string();
     let tx1 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
-    let _tx2 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
     let mut votes = HashMap::new();
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert_eq!(ledger.config.min_fee, 10);
@@ -56,20 +56,151 @@ fn test_governance_updates_config() {
 
 #[test]
 fn test_governance_vrf_params() {
-    let (cfg, _tmp) = gen_temp_config();
+    let (mut cfg, _tmp) = gen_temp_config();
+    let kp = BlsKeypair::generate().unwrap();
+    cfg.initial_balances = vec![(hex::encode(kp.public_bytes()), 1000)];
     let mut ledger = Ledger::new(vec![1000u64], &cfg).unwrap();
-    let kp = BlsKeypair::generate().expect("test");
     let mut votes = HashMap::new();
 
     let cmd1 = "set_vrf_threshold 0.25".to_string();
     let tx1 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
-    let _tx2 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert!((ledger.config.vrf_threshold - 0.25).abs() < f64::EPSILON);
 
     let cmd2 = "set_vrf_win_limit 5".to_string();
-    let t3 = Tx::Gov(GovProposal::new(0, cmd2.clone(), &kp));
-    let _t4 = Tx::Gov(GovProposal::new(0, cmd2.clone(), &kp));
+    let t3 = Tx::Gov(GovProposal::for_epoch(0, 1, cmd2.clone(), &kp));
     apply_transactions(&mut ledger, &[t3], 0, &mut votes);
     assert_eq!(ledger.config.vrf_win_limit, 5);
+}
+
+#[test]
+fn authenticated_quorum_survives_restart_and_rejects_replays() {
+    use your_coin::{consensus::apply_batch, Storage};
+    let (mut cfg, _tmp) = gen_temp_config();
+    let keys: Vec<_> = (0..4).map(|_| BlsKeypair::generate().unwrap()).collect();
+    cfg.initial_balances = keys
+        .iter()
+        .map(|k| (hex::encode(k.public_bytes()), 100))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Storage::open(dir.path()).unwrap();
+    let mut ledger = Ledger::new(vec![100; 4], &cfg).unwrap();
+    let vote = |i: usize| Tx::Gov(GovProposal::new(i, "set_min_fee 7".into(), &keys[i]));
+    let forged = Tx::Gov(GovProposal::new(1, "set_min_fee 7".into(), &keys[0]));
+    let bad = Tx::Gov(GovProposal::new(
+        1,
+        "set_block_time_secs 0".into(),
+        &keys[1],
+    ));
+    let accepted = apply_batch(&mut ledger, &[vote(0), vote(0), forged, bad, vote(1)]);
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(ledger.config.min_fee, 0);
+    store.save_accounts(&ledger).unwrap();
+    let mut ledger = Ledger::new_with_store(vec![], Some(&store), &cfg).unwrap();
+    apply_batch(&mut ledger, &[vote(2)]);
+    assert_eq!(ledger.config.min_fee, 7);
+    store.save_accounts(&ledger).unwrap();
+    let mut ledger = Ledger::new_with_store(vec![], Some(&store), &cfg).unwrap();
+    assert_eq!(ledger.config.min_fee, 7);
+    assert_eq!(ledger.governance.epoch, 1);
+    assert!(apply_batch(&mut ledger, &[vote(0), vote(1), vote(2)]).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_validators_commit_only_after_both_sign() {
+    use futures::StreamExt;
+    use libp2p::swarm::SwarmEvent;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, RwLock};
+    use tokio::time::{sleep, timeout, Duration};
+    use your_coin::{consensus::run_committee, p2p::P2PNode, vrf::VrfKeypair};
+    let (mut cfg, _tmp) = gen_temp_config();
+    let keys = [
+        BlsKeypair::generate().unwrap(),
+        BlsKeypair::generate().unwrap(),
+    ];
+    cfg.initial_balances = vec![
+        (String::new(), 1000),
+        (hex::encode(keys[0].public_bytes()), 100),
+        (hex::encode(keys[1].public_bytes()), 100),
+    ];
+    cfg.initial_stakes = vec![(1, 10), (2, 10)];
+    cfg.validator_vrf_keys = keys
+        .iter()
+        .map(|key| hex::encode(&VrfKeypair::for_validator(key).unwrap().pk))
+        .collect();
+    let ledger = Ledger::new_with_store(vec![1000, 100, 100], None, &cfg).unwrap();
+    let ledgers = [
+        Arc::new(RwLock::new(ledger.clone())),
+        Arc::new(RwLock::new(ledger)),
+    ];
+    let mut peers = vec![];
+    let mut nodes = vec![];
+    for _ in 0..2 {
+        let mut node =
+            P2PNode::ephemeral("/ip4/127.0.0.1/tcp/0".parse().unwrap(), cfg.gossip_params())
+                .unwrap();
+        loop {
+            if let Some(SwarmEvent::NewListenAddr { address, .. }) = node.swarm.next().await {
+                peers.push(address);
+                break;
+            }
+        }
+        nodes.push(node);
+    }
+    let txs: VecDeque<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| Tx::Gov(GovProposal::new(i + 1, "set_min_fee 17".into(), k)))
+        .collect();
+    let pool = Arc::new(Mutex::new(txs));
+    let mut tasks = vec![];
+    for (i, mut node) in nodes.into_iter().enumerate() {
+        if i == 1 {
+            sleep(Duration::from_secs(3)).await;
+            assert_eq!(ledgers[0].read().unwrap().current_round, 0);
+            assert_eq!(pool.lock().unwrap().len(), 2);
+            node.dial(peers[0].clone()).unwrap();
+        }
+        let local = ledgers[i].clone();
+        let queue = if i == 0 {
+            pool.clone()
+        } else {
+            Default::default()
+        };
+        let signer = keys[i].clone();
+        let committee = [keys[0].public, keys[1].public];
+        tasks.push(tokio::spawn(async move {
+            run_committee(
+                node,
+                local,
+                queue,
+                signer.clone(),
+                VrfKeypair::for_validator(&signer).unwrap(),
+                i + 1,
+                &committee,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    timeout(Duration::from_secs(14), async {
+        while !ledgers.iter().all(|l| l.read().unwrap().current_round == 1) {
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for task in tasks {
+        task.abort();
+    }
+    for l in ledgers {
+        let l = l.read().unwrap();
+        assert_eq!(l.config.min_fee, 17);
+        assert_eq!(l.balances, [900, 190, 90]);
+        assert_eq!(l.stakes, [0, 10, 10]);
+    }
+    assert!(pool.lock().unwrap().is_empty());
 }

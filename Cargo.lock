@@ -7028,6 +7028,7 @@ dependencies = [
  "eframe",
  "env_logger 0.11.8",
  "futures",
+ "getrandom 0.2.16",
  "hex",
  "http",
  "hyper",

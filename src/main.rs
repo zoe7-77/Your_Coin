@@ -4,10 +4,11 @@ use libp2p::multiaddr::Multiaddr;
 use log::{error, info, warn};
 use your_coin::bls::BlsKeypair;
 use your_coin::config::Config;
-use your_coin::consensus::run_multi_node;
+use your_coin::consensus::{apply_batch, run_persistent_committee, CommitHook};
 use your_coin::error::Result;
 use your_coin::ledger::Ledger;
 use your_coin::monitor::{self, Metrics};
+use your_coin::p2p::P2PNode;
 use your_coin::run_wallet_gui;
 use your_coin::simple_archive::SimpleArchive;
 use your_coin::storage::Storage;
@@ -24,16 +25,66 @@ use std::time::Duration;
 #[tokio::main]
 async fn main() -> Result<()> {
     // 1. 加载配置
-    let config = Config::try_load("config.toml");
+    let mut args = std::env::args_os().skip(1);
+    let mut validator = None;
+    let headless = match args.next() {
+        Some(arg)
+            if (arg == "--validator-public" || arg == "--validator-stdin")
+                && args.next().is_none() =>
+        {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                return Err(your_coin::error::YourCoinError::ConfigError(
+                    "pipe a hex key via protected stdin".into(),
+                ));
+            }
+            let mut line = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut line)?;
+            let mut raw = zeroize::Zeroizing::new([0u8; 32]);
+            hex::decode_to_slice(line.trim(), raw.as_mut())
+                .map_err(|_| your_coin::error::YourCoinError::InvalidAccount)?;
+            let key = BlsKeypair::from_bytes(&*raw)?;
+            if arg == "--validator-public" {
+                println!(
+                    "BLS {}\nVRF {}",
+                    hex::encode(key.public_bytes()),
+                    hex::encode(&VrfKeypair::for_validator(&key)?.pk)
+                );
+                return Ok(());
+            }
+            validator = Some(key);
+            true
+        }
+        None => false,
+        Some(arg) if arg == "--headless" && args.next().is_none() => true,
+        _ => {
+            return Err(your_coin::error::YourCoinError::ConfigError(
+                "Usage: your_coin_bin [--headless | --validator-stdin | --validator-public]".into(),
+            ))
+        }
+    };
+    let config = Config::load("config.toml")?;
+    if headless && validator.is_none() && !config.initial_stakes.is_empty()
+        || config.initial_stakes.is_empty()
+            && (!config.boot_nodes.is_empty() || validator.is_some())
+    {
+        return Err(your_coin::error::YourCoinError::ConfigError(
+            "validator mode requires initial_stakes and a desktop signer or --validator-stdin"
+                .into(),
+        ));
+    }
     std::env::set_var("RUST_LOG", &config.log_level);
     env_logger::init();
-    info!("[节点启动] 配置: {:?}", config);
+    info!(
+        "[节点启动] RPC 端口 {}，监控端口 {}",
+        config.rpc_port, config.metrics_port
+    );
 
     let registry = prometheus::Registry::new();
     let metrics = Metrics::new(&registry)?;
     let metrics_port = config.metrics_port;
 
-    tokio::spawn(monitor::start_server(metrics_port, registry));
+    let metrics_task = tokio::spawn(monitor::start_server(metrics_port, registry));
 
     // 打开本地存储
     let storage = Storage::open(&config.data_dir)?;
@@ -56,11 +107,10 @@ async fn main() -> Result<()> {
         error!("[账本承诺根] ledger lock poisoned");
     }
 
-    // 3. 创建 BLS 密钥传递通道，由 GUI 输入后发送
-    let (kp_tx, kp_rx) = tokio::sync::oneshot::channel::<BlsKeypair>();
-
-    // 4. 启动内置 DHT 归档节点
-    let listen: Multiaddr = config.archive_listen.parse().expect("bad multiaddr");
+    // 启动内置 DHT 归档节点
+    let listen: Multiaddr = config.archive_listen.parse().map_err(|_| {
+        your_coin::error::YourCoinError::ConfigError("invalid archive_listen".into())
+    })?;
     let peers: Vec<Multiaddr> = config
         .archive_boot_nodes
         .iter()
@@ -69,7 +119,7 @@ async fn main() -> Result<()> {
     let (archive_task, archive_handle) = SimpleArchive::new(listen, peers);
     tokio::spawn(archive_task.run());
 
-    // 5. 启动交易池（内存简易版）
+    // 启动交易池（内存简易版）
     let tx_pool = Arc::new(Mutex::new(VecDeque::<Tx>::new()));
 
     // 5.1 启动 RPC 服务，提供外部接口
@@ -77,7 +127,7 @@ async fn main() -> Result<()> {
     let rpc_pool = Arc::clone(&tx_pool);
     let rpc_port = config.rpc_port;
     let rpc_key = config.rpc_api_key.clone();
-    tokio::spawn(your_coin::start_rpc_server(
+    let rpc_task = tokio::spawn(your_coin::start_rpc_server(
         rpc_port,
         rpc_key,
         rpc_ledger,
@@ -86,177 +136,179 @@ async fn main() -> Result<()> {
         storage.clone(),
     ));
 
-    // 5.5 启动简化共识线程（VRF+BLS+P2P）
-    let ledger_cons = Arc::clone(&ledger);
-    let pool_cons = Arc::clone(&tx_pool);
-    let vrf_key = match VrfKeypair::generate() {
-        Ok(k) => k,
-        Err(e) => {
-            error!("[vrf] key generation failed: {e:?}");
-            return Err(e);
+    // Persistence is synchronous with commit. Network archiving never owns the transaction pool.
+    let (archive_tx, mut archive_rx) = tokio::sync::mpsc::channel::<(RecordKey, Vec<u8>)>(32);
+    tokio::spawn(async move {
+        while let Some((key, body)) = archive_rx.recv().await {
+            if let Err(e) = archive_handle.put(key, body).await {
+                warn!("DHT archive failed: {e}");
+            }
         }
+    });
+    let backup_dir = std::path::Path::new(&config.data_dir).join("backup");
+    let history = storage.clone();
+    let persist: CommitHook = Box::new(move |next, accepted| {
+        let body = bincode::serialize(accepted)
+            .map_err(|e| your_coin::error::YourCoinError::SerializeError(e.to_string()))?;
+        let hash = your_coin::utils::blake2b32(&body)?;
+        let mut root = Vec::new();
+        next.commitment
+            .serialize_uncompressed(&mut root)
+            .map_err(|e| your_coin::error::YourCoinError::SerializeError(e.to_string()))?;
+        if next.config.initial_stakes.is_empty() {
+            storage.commit(next, accepted, None)?;
+        }
+        if let Err(e) = storage
+            .append_commitment(&root)
+            .and_then(|_| storage.append_txs(&body))
+            .and_then(|_| storage.append_cid(&hex::encode(hash)))
+            .and_then(|_| storage.backup_to(&backup_dir))
+        {
+            error!("local archive failed: {e}");
+        }
+        if archive_tx.try_send((RecordKey::new(&hash), body)).is_err() {
+            warn!("DHT queue full or closed, block retained locally");
+        }
+        Ok(())
+    });
+
+    let (stopped, mut stopped_rx) = tokio::sync::oneshot::channel();
+    let signer = if config.initial_stakes.is_empty() {
+        let local = ledger.clone();
+        let pool = tx_pool.clone();
+        tokio::spawn(async move {
+            loop {
+                let delay = match local.read() {
+                    Ok(l) => l.config.block_time_secs,
+                    Err(_) => return,
+                };
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let Ok(mut live) = local.write() else { return };
+                let Ok(mut queue) = pool.lock() else { return };
+                if queue.is_empty() {
+                    continue;
+                }
+                let mut next = live.clone();
+                next.set_current_round(next.current_round.saturating_add(1));
+                let mut size = 8;
+                let batch: Vec<_> = queue
+                    .iter()
+                    .take_while(|tx| {
+                        size += bincode::serialized_size(tx).unwrap_or_default() as usize;
+                        size <= next.config.max_block_size
+                    })
+                    .cloned()
+                    .collect();
+                if batch.is_empty() {
+                    queue.pop_front();
+                    warn!("transaction exceeds block size");
+                    continue;
+                }
+                let accepted = apply_batch(&mut next, &batch);
+                if !accepted.is_empty() {
+                    if let Err(e) = persist(&next, &accepted) {
+                        error!("commit failed: {e}");
+                        continue;
+                    }
+                    *live = next;
+                    metrics.blocks.inc();
+                    metrics.txs.inc_by(accepted.len() as u64);
+                }
+                queue.drain(..batch.len());
+            }
+        });
+        None
+    } else {
+        let (sender, mut receiver) = tokio::sync::watch::channel::<Option<BlsKeypair>>(None);
+        let network = ledger.clone();
+        let pool = tx_pool.clone();
+        let cfg = config.clone();
+        let keys: Vec<_> = cfg
+            .initial_stakes
+            .iter()
+            .map(|&(i, _)| {
+                let bytes = hex::decode(&cfg.initial_balances[i].0).expect("validated key");
+                BlsKeypair::public_from_bytes(&bytes).expect("validated key")
+            })
+            .collect();
+        let persist = Arc::new(persist);
+        tokio::spawn(async move {
+            loop {
+                let active = receiver.borrow_and_update().clone();
+                let Some(key) = active else {
+                    if receiver.changed().await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let save = persist.clone();
+                let session = async {
+                    let idx = find_index_by_pubkey(&cfg, &key.public_bytes())
+                        .ok_or(your_coin::error::YourCoinError::InvalidAccount)?;
+                    let addr = format!("/ip4/0.0.0.0/tcp/{}", cfg.p2p_port)
+                        .parse()
+                        .expect("valid port");
+                    let mut node = P2PNode::new(addr, false, cfg.gossip_params()).await?;
+                    for peer in &cfg.boot_nodes {
+                        if let Err(e) = node.dial(peer.parse().map_err(|_| {
+                            your_coin::error::YourCoinError::ConfigError("bad boot node".into())
+                        })?) {
+                            warn!("boot peer unavailable, will retry: {e}");
+                        }
+                    }
+                    let vrf = VrfKeypair::for_validator(&key)?;
+                    run_persistent_committee(
+                        node,
+                        network.clone(),
+                        pool.clone(),
+                        key,
+                        vrf,
+                        idx,
+                        &keys,
+                        Some(metrics.clone()),
+                        Some(Box::new(move |l, t| save(l, t))),
+                        Some(history.clone()),
+                    )
+                    .await
+                };
+                tokio::select! {
+                    biased;
+                    changed = receiver.changed() => if changed.is_err() {break;},
+                    result = session => {
+                        if headless {let _ = stopped.send(result);break;}
+                        if let Err(e) = result {error!("validator stopped: {e}");}
+                        if receiver.changed().await.is_err() {break;}
+                    }
+                }
+            }
+        });
+        Some(sender)
     };
-    let port = config.p2p_port;
-    let metrics_clone = metrics.clone();
-    let config_cons = config.clone();
-    tokio::spawn(async move {
-        match kp_rx.await {
-            Ok(bls_cons) => {
-                let peers: Vec<Multiaddr> = config_cons
-                    .boot_nodes
-                    .iter()
-                    .filter_map(|a| a.parse().ok())
-                    .collect();
-                let all_pks: Vec<_> = config_cons
-                    .initial_balances
-                    .iter()
-                    .filter_map(|(addr, _)| hex::decode(addr).ok())
-                    .filter_map(|b| your_coin::bls::BlsKeypair::public_from_bytes(&b))
-                    .collect();
-                let node_idx =
-                    find_index_by_pubkey(&config_cons, &bls_cons.public_bytes()).unwrap_or(0);
-                let total_nodes = all_pks.len();
-                let _ = run_multi_node(
-                    port,
-                    peers,
-                    ledger_cons,
-                    pool_cons,
-                    bls_cons,
-                    vrf_key,
-                    node_idx,
-                    total_nodes,
-                    &all_pks,
-                    config_cons.gossip_params(),
-                    Some(metrics_clone),
-                )
-                .await;
-            }
-            Err(_) => error!("[consensus] key channel closed"),
+
+    if headless {
+        if let (Some(sender), Some(key)) = (&signer, validator) {
+            sender.send_replace(Some(key));
+        } else {
+            info!("[节点启动] 无界面模式，未参与多节点共识");
         }
-    });
-
-    // 6. 启动后台区块生产线程
-    let ledger2 = Arc::clone(&ledger);
-    let tx_pool2 = Arc::clone(&tx_pool);
-    let storage2 = storage.clone();
-    let config2 = config.clone(); // 注意：Config 需实现 Clone
-
-    tokio::spawn(async move {
-        let mut round_counter = 0u64;
-        loop {
-            tokio::time::sleep(Duration::from_secs(config2.block_time_secs)).await;
-            round_counter += 1;
-
-            // 收集当前交易池
-            let txs: Vec<_> = {
-                let mut pool = match tx_pool2.lock() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        error!("tx_pool lock poisoned");
-                        continue;
-                    }
-                };
-                let txs: Vec<_> = pool.drain(..).collect();
-                txs
-            };
-
-            if txs.is_empty() {
-                info!("[区块生产] 暂无新交易");
-                continue;
+        return tokio::select! {
+            result = &mut stopped_rx, if signer.is_some() => result.unwrap_or_else(|_| Err(
+                your_coin::error::YourCoinError::NetworkError("validator task stopped".into())
+            )),
+            signal = tokio::signal::ctrl_c() => Ok(signal?),
+            result = rpc_task => {
+                result?;
+                Err(your_coin::error::YourCoinError::RpcError("RPC server stopped".into()))
             }
-
-            {
-                // 先锁账本再处理交易
-                let mut ledger = match ledger2.write() {
-                    Ok(l) => l,
-                    Err(_) => {
-                        error!("[区块生产] ledger write lock poisoned");
-                        continue;
-                    }
-                };
-                ledger.set_current_round(round_counter);
-                let _ = ledger.lazy_recycle_accounts_dynamic();
-
-                // 执行所有交易（必须先验证签名与见证）
-                use std::sync::atomic::Ordering;
-                for tx in &txs {
-                    if let Tx::Transfer(t) = tx {
-                        if let Err(e) = tx.verify(&ledger) {
-                            warn!("[区块生产] tx verify failed: {e:?}");
-                            continue;
-                        }
-                        if let Err(e) = ledger.transfer(t.from, t.to, t.amt) {
-                            error!("[区块生产] 转账失败: {e:?}");
-                        } else {
-                            ledger.nonces[t.from].fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
-
-                info!("[区块生产] 新账本根: {:?}", ledger.commitment);
-                if let Err(e) = storage2.save_balances(&ledger.balances) {
-                    error!("[存储] 保存余额失败: {e:?}");
-                }
-                let nonce_vals: Vec<u64> = ledger
-                    .nonces
-                    .iter()
-                    .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
-                    .collect();
-                if let Err(e) = storage2.save_nonces(&nonce_vals) {
-                    error!("[存储] 保存nonce失败: {e:?}");
-                }
-                let mut cbytes = Vec::new();
-                if let Err(e) = ledger.commitment.serialize_uncompressed(&mut cbytes) {
-                    error!("[存储] commitment serialize error: {e:?}");
-                }
-                if let Err(e) = storage2.append_commitment(&cbytes) {
-                    error!("[存储] 追加commitment失败: {e:?}");
-                }
+            result = metrics_task => {
+                result?;
+                Err(your_coin::error::YourCoinError::NetworkError("metrics server stopped".into()))
             }
+        };
+    }
 
-            // 打包区块正文并存入DHT
-            let tx_bytes = match bincode::serialize(&txs) {
-                Ok(b) => b,
-                Err(e) => {
-                    error!("[区块生产] serialize txs failed: {e:?}");
-                    continue;
-                }
-            };
-            let key_hash = match your_coin::utils::blake2b32(&tx_bytes) {
-                Ok(h) => h,
-                Err(e) => {
-                    error!("[归档] hash failed: {e:?}");
-                    continue;
-                }
-            };
-            let record_key = RecordKey::new(&key_hash);
-            if let Err(e) = archive_handle
-                .put(record_key.clone(), tx_bytes.clone())
-                .await
-            {
-                error!("[归档] 上传失败: {e:?}");
-                continue;
-            }
-            info!(
-                "[区块生产] 区块正文已归档为 {:?}",
-                hex::encode(record_key.to_vec())
-            );
-            if let Err(e) = storage2.append_txs(&tx_bytes) {
-                error!("[存储] 追加交易失败: {e:?}");
-            }
-            let cid_hex = hex::encode(record_key.to_vec());
-            if let Err(e) = storage2.append_cid(&cid_hex) {
-                error!("[存储] 追加CID失败: {e:?}");
-            }
-            let backup_dir = std::path::Path::new(&config2.data_dir).join("backup");
-            if let Err(e) = storage2.backup_to(&backup_dir) {
-                error!("[存储] 备份失败: {e:?}");
-            }
-        }
-    });
-
-    // 7. 图形界面钱包（egui）
-    run_wallet_gui(ledger, tx_pool, Arc::new(config), kp_tx)?;
+    // 图形界面钱包（egui）
+    run_wallet_gui(ledger, tx_pool, Arc::new(config), signer)?;
 
     Ok(())
 }
@@ -345,13 +397,7 @@ fn wallet_cli(
 
                         // 克隆账本并应用本次转账，生成更新后账本的见证
                         let mut tmp_ledger = ledger.clone();
-                        let new_from = tmp_ledger.balances[from_idx] - amt;
-                        let new_to = if to < tmp_ledger.balances.len() {
-                            tmp_ledger.balances[to] + amt
-                        } else {
-                            amt
-                        };
-                        tmp_ledger.batch_update(&[from_idx, to], &[new_from, new_to])?;
+                        tmp_ledger.transfer(from_idx, to, amt)?;
                         let out_from =
                             Witness::from_proof(&tmp_ledger.gen_witness(from_idx)?, from_idx)?;
                         let out_to = Witness::from_proof(&tmp_ledger.gen_witness(to)?, to)?;
