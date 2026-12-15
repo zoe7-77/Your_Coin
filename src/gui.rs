@@ -173,7 +173,6 @@ struct WalletApp {
     ledger: Arc<RwLock<Ledger>>,
     tx_pool: Arc<Mutex<VecDeque<Tx>>>,
     keypair: Option<BlsKeypair>,
-    config: Arc<Config>,
     cache: WitnessCache,
     to_input: String,
     amt_input: String,
@@ -193,13 +192,11 @@ impl WalletApp {
         ledger: Arc<RwLock<Ledger>>,
         tx_pool: Arc<Mutex<VecDeque<Tx>>>,
         keypair: BlsKeypair,
-        config: Arc<Config>,
     ) -> Self {
         Self {
             ledger,
             tx_pool,
             keypair: Some(keypair),
-            config,
             cache: WitnessCache::default(),
             to_input: String::new(),
             amt_input: String::new(),
@@ -250,10 +247,12 @@ impl WalletApp {
     fn my_index(&self) -> Option<usize> {
         let kp = self.keypair.as_ref()?;
         let pk_bytes = kp.public_bytes();
-        self.config
-            .initial_balances
+        self.ledger
+            .read()
+            .ok()?
+            .owners()
             .iter()
-            .position(|(addr, _)| match hex::decode(addr) {
+            .position(|addr| match hex::decode(addr) {
                 Ok(bytes) => bytes == pk_bytes,
                 Err(_) => false,
             })
@@ -279,10 +278,12 @@ impl WalletApp {
             i
         } else {
             let pk_bytes = hex::decode(self.to_input.trim()).map_err(|_| Msg::InvalidAccount)?;
-            self.config
-                .initial_balances
+            self.ledger
+                .read()
+                .map_err(|_| Msg::LedgerLockFail)?
+                .owners()
                 .iter()
-                .position(|(addr, _)| match hex::decode(addr) {
+                .position(|addr| match hex::decode(addr) {
                     Ok(bytes) => bytes == pk_bytes,
                     Err(_) => false,
                 })
@@ -356,7 +357,7 @@ impl WalletApp {
                 };
                 let mut tmp = ledger.clone();
                 drop(ledger);
-                if let Err(e) = tmp.transfer(my_idx, to, amt) {
+                if let Err(e) = tmp.pay(my_idx, to, amt, tmp.config.min_fee) {
                     self.status = UiStatus::Error(format!("状态更新失败: {e}"));
                     return;
                 }
@@ -399,7 +400,12 @@ impl WalletApp {
                     return;
                 }
             };
-            let tx = match Tx::new(my_idx, to, amt, nonce, pi_in, out_from, out_to, kp) {
+            let Ok(snapshot) = self.ledger.read() else {
+                return;
+            };
+            let tx = match Tx::new(
+                &snapshot, my_idx, to, amt, nonce, pi_in, out_from, out_to, kp,
+            ) {
                 Ok(tx) => tx,
                 Err(e) => {
                     self.status = UiStatus::Error(format!("构造交易失败: {e}"));
@@ -407,7 +413,11 @@ impl WalletApp {
                 }
             };
             if let Ok(mut pool) = self.tx_pool.lock() {
-                pool.push_back(tx);
+                if tx.verify(&snapshot).is_err() || !tx.enqueue(&mut pool) {
+                    self.status =
+                        UiStatus::Error("无效收款账户、过期交易、重复交易或交易池已满".into());
+                    return;
+                }
             } else {
                 self.status = UiStatus::Error(t(Msg::PoolLockFail).into());
                 return;
@@ -435,6 +445,29 @@ impl eframe::App for WalletApp {
                     .size(TextStyle::Heading.resolve(ui.style()).size)
                     .strong(),
                 );
+                if let Ok(l) = self.ledger.read() {
+                    ui.label(format!("转账手续费 {}", l.config.min_fee));
+                    if let Some(key) = &self.keypair {
+                        let pk = hex::encode(key.public_bytes());
+                        ui.label(format!("BLS {pk}"));
+                        if !l.owners().contains(&pk) && ui.button("签名注册零余额账户").clicked()
+                        {
+                            let tx =
+                                Tx::Register(crate::tx::Registration::new(l.genesis_id(), key));
+                            if tx.verify(&l).is_ok()
+                                && self
+                                    .tx_pool
+                                    .lock()
+                                    .is_ok_and(|mut pool| tx.enqueue(&mut pool))
+                            {
+                                self.status = UiStatus::Success("注册已提交，等待出块".into());
+                            } else {
+                                self.status =
+                                    UiStatus::Error("注册失败，请检查容量或重复申请".into());
+                            }
+                        }
+                    }
+                }
                 ui.add_space(16.0);
 
                 egui::Frame::group(ui.style())
@@ -558,7 +591,6 @@ impl eframe::App for GuiMain {
                         self.ledger.clone(),
                         self.tx_pool.clone(),
                         kp,
-                        self.config.clone(),
                     )));
                 }
             }
@@ -589,7 +621,7 @@ mod tests {
         let key = BlsKeypair::generate().unwrap();
         let (sender, receiver) = watch::channel(Some(key.clone()));
         let mut app = GuiMain::new(ledger.clone(), pool.clone(), config.clone(), Some(sender));
-        app.state = GuiState::Wallet(Box::new(WalletApp::new(ledger, pool, key, config)));
+        app.state = GuiState::Wallet(Box::new(WalletApp::new(ledger, pool, key)));
         assert!(!app.expire_session(Duration::from_secs(60)));
         assert!(app.expire_session(Duration::ZERO));
         assert!(receiver.borrow().is_none());

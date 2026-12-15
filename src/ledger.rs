@@ -83,6 +83,8 @@ pub struct ChainState {
 }
 
 pub struct Ledger {
+    pub(crate) owners: Vec<String>,
+    pub(crate) genesis_id: [u8; 32],
     pub chain: ChainState,
     pub governance: Governance,
     pub balances: Vec<u64>,                // 所有账户余额数组
@@ -112,7 +114,7 @@ pub struct Ledger {
     total_supply: u64,
 
     /// Maximum supported KZG parameters loaded at startup
-    pub params: LedgerParams,
+    pub params: std::sync::Arc<LedgerParams>,
     /// Current domain size used for commitments
     pub domain_size: usize,
     pub config: crate::config::Config,
@@ -122,6 +124,8 @@ impl Clone for Ledger {
     fn clone(&self) -> Self {
         Self {
             chain: self.chain.clone(),
+            owners: self.owners.clone(),
+            genesis_id: self.genesis_id,
             governance: self.governance.clone(),
             balances: self.balances.clone(),
             stakes: self.stakes.clone(),
@@ -364,9 +368,39 @@ impl Ledger {
         }
     }
 
-    /// Return the public key bytes of an account if known from the config
+    pub fn genesis_id(&self) -> [u8; 32] {
+        self.genesis_id
+    }
+    pub fn owners(&self) -> &[String] {
+        &self.owners
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn register_owner(&mut self, pk: &[u8]) -> Result<()> {
+        let idx = self.balances.len();
+        if idx != self.owners.len() {
+            return Err(YourCoinError::InvalidAccount);
+        }
+        self.transfer_from_genesis(idx, 0)?;
+        self.owners.push(hex::encode(pk));
+        Ok(())
+    }
+
+    /// Debit a signed fee to the genesis pool, preserving the total supply.
+    pub fn pay(&mut self, from: usize, to: usize, amt: u64, fee: u64) -> Result<()> {
+        let debit = amt.checked_add(fee).ok_or(YourCoinError::Overflow)?;
+        if self.balances.get(from).copied().unwrap_or(0) < debit {
+            return Err(YourCoinError::InsufficientBalance);
+        }
+        self.transfer(from, to, amt)?;
+        if fee != 0 {
+            self.transfer(from, Self::GENESIS_INDEX, fee)?;
+        }
+        Ok(())
+    }
+
     pub fn account_pubkey_bytes(&self, idx: usize) -> Option<Vec<u8>> {
-        let addr = self.config.initial_balances.get(idx)?.0.as_str();
+        let addr = self.owners.get(idx)?.as_str();
         hex::decode(addr).ok()
     }
 
@@ -377,62 +411,17 @@ impl Ledger {
         self.last_active[idx] = self.current_round;
     }
 
-    /// Lazily recycle at most `check_count` inactive accounts
-    pub fn lazy_recycle_accounts(&mut self, check_count: usize) -> Result<()> {
-        if self.balances.len() <= 1 {
-            return Ok(());
-        }
-        let rounds_per_year = 31_536_000 / self.config.block_time_secs;
-        let threshold = 50 * rounds_per_year;
-        let mut changed = false;
-        let total = self.balances.len();
-        for _ in 0..check_count.min(total - 1) {
-            self.last_checked = (self.last_checked + 1) % total;
-            let idx = self.last_checked;
-            if idx == Self::GENESIS_INDEX {
-                continue;
-            }
-            if self.current_round - self.last_active.get(idx).copied().unwrap_or(0) >= threshold {
-                let bal = self.balances[idx];
-                let stake = self.stakes.get(idx).copied().unwrap_or(0);
-                // Skip recycling if the account still has any staked or locked funds
-                if stake > 0 {
-                    continue;
-                }
-                if bal > 0 {
-                    self.balances[Self::GENESIS_INDEX] = self.balances[Self::GENESIS_INDEX]
-                        .checked_add(bal)
-                        .ok_or(YourCoinError::Overflow)?;
-                }
-                self.balances[idx] = 0;
-                if idx < self.stakes.len() {
-                    self.stakes[idx] = 0;
-                }
-                self.nonces[idx].store(0, Ordering::Relaxed);
-                self.touch(Self::GENESIS_INDEX);
-                self.touch(idx);
-                self.recycled.push(idx);
-                changed = true;
-            }
-        }
-        if changed {
-            self.refresh_params_and_commit()?;
-        }
-        self.maybe_assert_total()
+    /// Account indices are permanent. Keep the maintenance API for older callers.
+    pub fn lazy_recycle_accounts(&mut self, _count: usize) -> Result<()> {
+        Ok(())
     }
-
-    /// Dynamically recycle a fraction of inactive accounts
     pub fn lazy_recycle_accounts_dynamic(&mut self) -> Result<()> {
-        let pct = self.balances.len().max(1) / 100;
-        let n = pct.clamp(20, 500);
-        self.lazy_recycle_accounts(n)
+        Ok(())
+    }
+    pub fn recycle_inactive_accounts(&mut self) -> Result<()> {
+        Ok(())
     }
 
-    pub fn recycle_inactive_accounts(&mut self) -> Result<()> {
-        let total = self.balances.len();
-        self.lazy_recycle_accounts(total)
-    }
-    /// 新建账本（创世），用初始余额数组
     pub fn new(balances: Vec<u64>, cfg: &crate::config::Config) -> Result<Self> {
         Self::from_accounts(balances, None, cfg)
     }
@@ -460,6 +449,22 @@ impl Ledger {
         } else {
             None
         };
+        if restored != nonces_from_store.is_some() {
+            return Err(YourCoinError::StorageError(
+                "incomplete account snapshot".into(),
+            ));
+        }
+        if !restored
+            && store.is_some()
+            && !balances
+                .iter()
+                .copied()
+                .eq(cfg.initial_balances.iter().map(|v| v.1))
+        {
+            return Err(YourCoinError::ConfigError(
+                "starting balances differ from genesis".into(),
+            ));
+        }
         let mut ledger = Self::from_accounts(balances, nonces_from_store, cfg)?;
         if !restored {
             for &(idx, amount) in &cfg.initial_stakes {
@@ -474,6 +479,11 @@ impl Ledger {
                 ledger.total_supply = Self::calc_total_supply(&ledger.balances, &stakes)?;
                 ledger.stakes = stakes;
                 ledger.current_round = round;
+            }
+            if restored {
+                store.restore_owners(&mut ledger)?;
+            } else {
+                store.save_accounts(&ledger)?;
             }
             store.restore_metadata(&mut ledger)?;
             ledger.governance = store.load_governance()?;
@@ -492,10 +502,30 @@ impl Ledger {
         // 初始化参数
         let n = balances.len().next_power_of_two().max(2); // KZG需要至少2个点
         #[cfg(target_arch = "wasm32")]
-        let params =
-            LedgerParams::from_bytes(include_bytes!("../kzg_params.bin"), &cfg.kzg_params_hash)?;
+        let params = {
+            static PARAMS: std::sync::OnceLock<std::sync::Arc<LedgerParams>> =
+                std::sync::OnceLock::new();
+            if cfg.kzg_params_hash != crate::Config::default().kzg_params_hash {
+                return Err(YourCoinError::ConfigError(
+                    "unexpected WASM parameters".into(),
+                ));
+            }
+            if let Some(p) = PARAMS.get() {
+                p.clone()
+            } else {
+                let p = std::sync::Arc::new(LedgerParams::from_bytes(
+                    include_bytes!("../kzg_params.bin"),
+                    &cfg.kzg_params_hash,
+                )?);
+                let _ = PARAMS.set(p.clone());
+                p
+            }
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        let params = LedgerParams::load_from_file(&cfg.kzg_params_path, &cfg.kzg_params_hash)?;
+        let params = std::sync::Arc::new(LedgerParams::load_from_file(
+            &cfg.kzg_params_path,
+            &cfg.kzg_params_hash,
+        )?);
         if n > params.domain_size {
             return Err(YourCoinError::ConfigError("kzg params too small".into()));
         }
@@ -531,6 +561,12 @@ impl Ledger {
         let recycled = Vec::new();
         Ok(Self {
             chain: ChainState::default(),
+            genesis_id: cfg.genesis_id(),
+            owners: cfg
+                .initial_balances
+                .iter()
+                .map(|(pk, _)| pk.to_ascii_lowercase())
+                .collect(),
             governance: Governance::default(),
             balances,
             stakes,
@@ -645,11 +681,7 @@ impl Ledger {
     /// Create a new account funded from the genesis pool
     pub fn create_account_from_genesis(&mut self, amt: u64) -> Result<usize> {
         self.lazy_recycle_accounts_dynamic()?;
-        let idx = if let Some(i) = self.recycled.pop() {
-            i
-        } else {
-            self.balances.len()
-        };
+        let idx = self.balances.len();
         self.ensure_capacity(idx)?;
         self.transfer_from_genesis(idx, amt)?;
         if idx >= self.last_active.len() {
@@ -1067,17 +1099,20 @@ mod tests {
     }
 
     #[test]
-    fn test_recycle_accounts() {
-        let balances = vec![100u64, 0];
+    fn inactive_owners_keep_balances_and_nonces() {
+        let balances = vec![100u64, 12];
         let (cfg, _tmp) = gen_temp_config();
         let mut ledger = Ledger::new(balances, &cfg).unwrap();
         let threshold = 50 * (31_536_000 / cfg.block_time_secs);
+        ledger.nonces[1].store(7, Ordering::Relaxed);
         ledger.set_current_round(threshold + 1);
         ledger.lazy_recycle_accounts(10).unwrap();
-        assert_eq!(ledger.recycled.len(), 1);
+        assert_eq!(ledger.balances[1], 12);
+        assert_eq!(ledger.nonces[1].load(Ordering::Relaxed), 7);
+        assert!(ledger.recycled.is_empty());
         assert_eq!(ledger.balances[Ledger::GENESIS_INDEX], 100);
         let idx = ledger.create_account_from_genesis(10).unwrap();
-        assert_eq!(idx, 1);
+        assert_eq!(idx, 2);
     }
 
     #[test]

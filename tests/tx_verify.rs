@@ -42,7 +42,7 @@ fn test_verify_pi_out_valid() {
     let keypair = BlsKeypair::generate().expect("test");
     cfg.initial_balances = vec![
         (hex::encode(keypair.public_bytes()), 100u64),
-        ("".into(), 0),
+        (Config::default().initial_balances[2].0.clone(), 0),
     ];
     let ledger = Ledger::new(balances.clone(), &cfg).unwrap();
 
@@ -57,7 +57,7 @@ fn test_verify_pi_out_valid() {
     let out_from = Witness::from_proof(&tmp.gen_witness(0).unwrap(), 0).unwrap();
     let out_to = Witness::from_proof(&tmp.gen_witness(1).unwrap(), 1).unwrap();
 
-    let tx = Tx::new(0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
+    let tx = Tx::new(&ledger, 0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
     assert!(tx.verify(&ledger).is_ok());
 }
 
@@ -68,7 +68,7 @@ fn test_verify_pi_out_tampered() {
     let keypair = BlsKeypair::generate().expect("test");
     cfg.initial_balances = vec![
         (hex::encode(keypair.public_bytes()), 100u64),
-        ("".into(), 0),
+        (Config::default().initial_balances[2].0.clone(), 0),
     ];
     let ledger = Ledger::new(balances.clone(), &cfg).unwrap();
 
@@ -87,7 +87,7 @@ fn test_verify_pi_out_tampered() {
     bytes[0] ^= 0x01;
     out_to = Witness::from_bytes(&bytes).unwrap();
 
-    let tx = Tx::new(0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
+    let tx = Tx::new(&ledger, 0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
     let err = tx.verify(&ledger).unwrap_err();
     match err {
         your_coin::error::YourCoinError::InvalidWitness => {}
@@ -102,7 +102,7 @@ fn test_verify_pi_out_stale() {
     let keypair = BlsKeypair::generate().expect("test");
     cfg.initial_balances = vec![
         (hex::encode(keypair.public_bytes()), 100u64),
-        ("".into(), 0),
+        (Config::default().initial_balances[2].0.clone(), 0),
     ];
     let ledger = Ledger::new(balances.clone(), &cfg).unwrap();
 
@@ -116,7 +116,7 @@ fn test_verify_pi_out_stale() {
     let out_from = Witness::from_proof(&ledger.gen_witness(0).unwrap(), 0).unwrap();
     let out_to = Witness::from_proof(&ledger.gen_witness(1).unwrap(), 1).unwrap();
 
-    let tx = Tx::new(0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
+    let tx = Tx::new(&ledger, 0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
     let err = tx.verify(&ledger).unwrap_err();
     match err {
         your_coin::error::YourCoinError::InvalidWitness => {}
@@ -131,7 +131,7 @@ fn test_verify_does_not_change_nonce() {
     let keypair = BlsKeypair::generate().expect("test");
     cfg.initial_balances = vec![
         (hex::encode(keypair.public_bytes()), 100u64),
-        ("".into(), 0),
+        (Config::default().initial_balances[2].0.clone(), 0),
     ];
     let ledger = Ledger::new(balances.clone(), &cfg).unwrap();
 
@@ -146,7 +146,7 @@ fn test_verify_does_not_change_nonce() {
     let out_from = Witness::from_proof(&tmp.gen_witness(0).unwrap(), 0).unwrap();
     let out_to = Witness::from_proof(&tmp.gen_witness(1).unwrap(), 1).unwrap();
 
-    let tx = Tx::new(0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
+    let tx = Tx::new(&ledger, 0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
 
     // nonce should remain unchanged after verification
     assert_eq!(
@@ -182,7 +182,7 @@ fn test_verify_invalid_from_index() {
     let out_to = Witness::from_proof(&proof_in, 0).unwrap();
 
     // use invalid from index 5
-    let tx = Tx::new(5, 0, 1, 0, pi_in, out_from, out_to, &keypair).unwrap();
+    let tx = Tx::new(&ledger, 5, 0, 1, 0, pi_in, out_from, out_to, &keypair).unwrap();
     let err = tx.verify(&ledger).unwrap_err();
     match err {
         your_coin::error::YourCoinError::InvalidAccount => {}

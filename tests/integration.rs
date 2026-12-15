@@ -56,6 +56,7 @@ fn test_end_to_end_transfer_and_archive() {
 
     // 2.3 构造并签名交易
     let tx = Tx::new(
+        &ledger.read().unwrap(),
         from_idx,
         to_idx,
         amt,
@@ -201,10 +202,13 @@ fn test_block_verify_reject_bad_signers() {
 fn test_storage_persistence() {
     let dir = tempfile::tempdir().unwrap();
     let store = Storage::open(dir.path()).unwrap();
-    let (cfg, _tmp) = gen_temp_config();
+    let (mut cfg, _tmp) = gen_temp_config();
+    cfg.initial_balances.truncate(2);
+    cfg.initial_balances[0].1 = 10;
+    cfg.initial_balances[1].1 = 20;
     let mut ledger = Ledger::new_with_store(vec![10u64, 20], Some(&store), &cfg).unwrap();
     ledger.transfer(0, 1, 10).unwrap();
-    store.save_balances(&ledger.balances).unwrap();
+    store.save_accounts(&ledger).unwrap();
     store.append_cid("cidtest").unwrap();
     let ledger2 = Ledger::new_with_store(vec![0, 0], Some(&store), &cfg).unwrap();
     assert_eq!(ledger2.balances[1], 30);

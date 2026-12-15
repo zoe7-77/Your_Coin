@@ -45,7 +45,7 @@ fn test_reject_invalid_transaction() {
     cfg.initial_balances = vec![
         ("".into(), 1000u64),
         (hex::encode(kp.public_bytes()), 100u64),
-        ("".into(), 0u64),
+        (Config::default().initial_balances[2].0.clone(), 0u64),
     ];
     let mut ledger = Ledger::new(vec![1000u64, 100, 0], &cfg).unwrap();
 
@@ -60,7 +60,7 @@ fn test_reject_invalid_transaction() {
     let out_from = Witness::from_proof(&tmp.gen_witness(1).unwrap(), 1).unwrap();
     let out_to = Witness::from_proof(&tmp.gen_witness(2).unwrap(), 2).unwrap();
 
-    let mut tx = Tx::new(1, 2, 50, 0, pi_in, out_from, out_to, &kp).unwrap();
+    let mut tx = Tx::new(&ledger, 1, 2, 50, 0, pi_in, out_from, out_to, &kp).unwrap();
     if let Tx::Transfer(ref mut t) = tx {
         t.sig[0] ^= 0x01; // corrupt signature
     }
@@ -71,8 +71,8 @@ fn test_reject_invalid_transaction() {
     use std::sync::atomic::Ordering;
     assert_eq!(ledger.nonces[1].load(Ordering::SeqCst), 0);
     assert_eq!(ledger.balances[1], 100);
-    // producer reward only
-    assert_eq!(ledger.balances[2], 100);
+    // Invalid batches cannot earn rewards
+    assert_eq!(ledger.balances[2], 0);
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn test_nonce_unchanged_on_insufficient_balance() {
     cfg.initial_balances = vec![
         ("".into(), 1000u64),
         (hex::encode(kp.public_bytes()), 10u64),
-        ("".into(), 0u64),
+        (Config::default().initial_balances[2].0.clone(), 0u64),
     ];
     let mut ledger = Ledger::new(vec![1000u64, 10, 0], &cfg).unwrap();
 
@@ -95,7 +95,7 @@ fn test_nonce_unchanged_on_insufficient_balance() {
     let out_from = Witness::from_proof(&proof_in, 1).unwrap();
     let out_to = Witness::from_proof(&ledger.gen_witness(2).unwrap(), 2).unwrap();
 
-    let tx = Tx::new(1, 2, 20, 0, pi_in, out_from, out_to, &kp).unwrap();
+    let tx = Tx::new(&ledger, 1, 2, 20, 0, pi_in, out_from, out_to, &kp).unwrap();
 
     let mut votes = HashMap::new();
     apply_transactions(&mut ledger, &[tx], 2, &mut votes);
@@ -103,5 +103,5 @@ fn test_nonce_unchanged_on_insufficient_balance() {
     use std::sync::atomic::Ordering;
     assert_eq!(ledger.nonces[1].load(Ordering::SeqCst), 0);
     assert_eq!(ledger.balances[1], 10);
-    assert_eq!(ledger.balances[2], 100);
+    assert_eq!(ledger.balances[2], 0);
 }

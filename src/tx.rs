@@ -11,6 +11,7 @@ pub struct TransferTx {
     pub to: usize,
     pub amt: u64,
     pub nonce: u64,
+    pub fee: u64,
     pub pi_in: Vec<u8>,
     pub pi_out: Vec<u8>,
     pub sig: Vec<u8>,
@@ -19,6 +20,7 @@ pub struct TransferTx {
 impl TransferTx {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        ledger: &Ledger,
         from: usize,
         to: usize,
         amt: u64,
@@ -30,7 +32,9 @@ impl TransferTx {
     ) -> Result<Self> {
         let batch = WitnessBatch::new(vec![out_from, out_to]);
         let pi_out = batch.to_bytes()?;
-        let msg = TransferTx::serialize_for_sign(from, to, amt, nonce, &pi_in, &pi_out)?;
+        let fee = ledger.config.min_fee;
+        let msg =
+            TransferTx::serialize_for_sign(ledger, fee, from, to, amt, nonce, &pi_in, &pi_out)?;
         let sig = BlsSignature::sign(&keypair.secret, &msg, crate::bls::DST_TX_SIG)
             .to_bytes()
             .to_vec();
@@ -39,13 +43,17 @@ impl TransferTx {
             to,
             amt,
             nonce,
+            fee,
             pi_in,
             pi_out,
             sig,
         })
     }
 
-    pub fn serialize_for_sign(
+    #[allow(clippy::too_many_arguments)]
+    fn serialize_for_sign(
+        ledger: &Ledger,
+        fee: u64,
         from: usize,
         to: usize,
         amt: u64,
@@ -53,7 +61,19 @@ impl TransferTx {
         pi_in: &[u8],
         pi_out: &[u8],
     ) -> Result<Vec<u8>> {
-        let tuple = (from, to, amt, nonce, pi_in, pi_out);
+        let recipient = ledger.account_pubkey_bytes(to).unwrap_or_default();
+        let tuple = (
+            b"transfer/v3",
+            ledger.genesis_id,
+            from,
+            to,
+            recipient,
+            amt,
+            fee,
+            nonce,
+            pi_in,
+            pi_out,
+        );
         bincode::serialize(&tuple).map_err(|e| YourCoinError::SerializeError(e.to_string()))
     }
 
@@ -61,10 +81,26 @@ impl TransferTx {
         if self.from >= ledger.balances.len() {
             return Err(YourCoinError::InvalidAccount);
         }
+        if self.to >= ledger.balances.len()
+            || self.to == 0
+            || ledger
+                .account_pubkey_bytes(self.to)
+                .and_then(|p| blst::min_pk::PublicKey::key_validate(&p).ok())
+                .is_none()
+        {
+            return Err(YourCoinError::InvalidAccount);
+        }
+        if self.fee != ledger.config.min_fee || self.nonce == u64::MAX {
+            return Err(YourCoinError::InvalidTx(
+                "wrong fee or exhausted nonce".into(),
+            ));
+        }
         if self.from == self.to || self.amt == 0 {
             return Err(YourCoinError::InvalidTx("empty or self transfer".into()));
         }
         let msg = Self::serialize_for_sign(
+            ledger,
+            self.fee,
             self.from,
             self.to,
             self.amt,
@@ -89,7 +125,7 @@ impl TransferTx {
             return Err(YourCoinError::InvalidWitness);
         }
         let mut tmp_ledger = ledger.clone();
-        tmp_ledger.transfer(self.from, self.to, self.amt)?;
+        tmp_ledger.pay(self.from, self.to, self.amt, self.fee)?;
         let batch = WitnessBatch::from_bytes(&self.pi_out)?;
         if batch.witnesses.len() != 2 {
             return Err(YourCoinError::InvalidWitness);
@@ -131,12 +167,14 @@ pub struct GovProposal {
 }
 
 impl GovProposal {
-    pub fn new(proposer: usize, cmd: String, keypair: &BlsKeypair) -> Self {
-        Self::for_epoch(proposer, 0, cmd, keypair)
+    pub fn new(chain: [u8; 32], proposer: usize, cmd: String, keypair: &BlsKeypair) -> Self {
+        Self::for_epoch(chain, proposer, 0, cmd, keypair)
     }
 
-    fn message(proposer: usize, epoch: u64, cmd: &str) -> Vec<u8> {
+    fn message(chain: [u8; 32], proposer: usize, epoch: u64, cmd: &str) -> Vec<u8> {
         [
+            b"governance/v3".as_slice(),
+            &chain,
             (proposer as u64).to_le_bytes().as_slice(),
             &epoch.to_le_bytes(),
             cmd.as_bytes(),
@@ -144,10 +182,16 @@ impl GovProposal {
         .concat()
     }
 
-    pub fn for_epoch(proposer: usize, epoch: u64, cmd: String, keypair: &BlsKeypair) -> Self {
+    pub fn for_epoch(
+        chain: [u8; 32],
+        proposer: usize,
+        epoch: u64,
+        cmd: String,
+        keypair: &BlsKeypair,
+    ) -> Self {
         let sig = BlsSignature::sign(
             &keypair.secret,
-            &Self::message(proposer, epoch, &cmd),
+            &Self::message(chain, proposer, epoch, &cmd),
             crate::bls::DST_GOV_SIG,
         )
         .to_bytes()
@@ -161,15 +205,49 @@ impl GovProposal {
     }
 
     #[allow(dead_code)]
-    pub fn verify(&self, pk_bytes: &[u8]) -> Result<()> {
+    pub fn verify(&self, chain: [u8; 32], pk_bytes: &[u8]) -> Result<()> {
         let pk =
             BlsKeypair::public_from_bytes(pk_bytes).ok_or(YourCoinError::InvalidBlsSignature)?;
         let sig = BlsSignature::from_bytes(&self.sig).ok_or(YourCoinError::InvalidBlsSignature)?;
         if !sig.verify(
             &pk,
-            &Self::message(self.proposer, self.epoch, &self.cmd),
+            &Self::message(chain, self.proposer, self.epoch, &self.cmd),
             crate::bls::DST_GOV_SIG,
         ) {
+            return Err(YourCoinError::InvalidBlsSignature);
+        }
+        Ok(())
+    }
+}
+
+/// Proof of possession. New accounts start empty and have no governance vote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Registration {
+    pub public_key: Vec<u8>,
+    pub sig: Vec<u8>,
+}
+impl Registration {
+    const DOMAIN: &'static [u8] = b"YourCoin/register/v3";
+    pub fn new(chain: [u8; 32], key: &BlsKeypair) -> Self {
+        let public_key = key.public_bytes().to_vec();
+        let msg = [chain.as_slice(), &public_key].concat();
+        let sig = BlsSignature::sign(&key.secret, &msg, Self::DOMAIN)
+            .to_bytes()
+            .to_vec();
+        Self { public_key, sig }
+    }
+    fn verify(&self, ledger: &Ledger) -> Result<()> {
+        let pk = blst::min_pk::PublicKey::key_validate(&self.public_key)
+            .map_err(|_| YourCoinError::InvalidAccount)?;
+        if self.public_key != pk.to_bytes()
+            || ledger.owners.len() != ledger.balances.len()
+            || ledger.owners.len() >= ledger.params.domain_size
+            || ledger.owners.contains(&hex::encode(&self.public_key))
+        {
+            return Err(YourCoinError::InvalidAccount);
+        }
+        let msg = [ledger.genesis_id.as_slice(), &self.public_key].concat();
+        if !BlsSignature::from_bytes(&self.sig).is_some_and(|s| s.verify(&pk, &msg, Self::DOMAIN)) {
             return Err(YourCoinError::InvalidBlsSignature);
         }
         Ok(())
@@ -181,11 +259,28 @@ impl GovProposal {
 pub enum Tx {
     Transfer(TransferTx),
     Gov(GovProposal),
+    Register(Registration),
 }
 
 impl Tx {
+    pub fn signature(&self) -> &[u8] {
+        match self {
+            Self::Transfer(t) => &t.sig,
+            Self::Gov(g) => &g.sig,
+            Self::Register(r) => &r.sig,
+        }
+    }
+    pub fn enqueue(&self, pool: &mut std::collections::VecDeque<Self>) -> bool {
+        if pool.len() >= 1024 || pool.iter().any(|t| t.signature() == self.signature()) {
+            return false;
+        }
+        pool.push_back(self.clone());
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        ledger: &Ledger,
         from: usize,
         to: usize,
         amt: u64,
@@ -196,16 +291,18 @@ impl Tx {
         keypair: &BlsKeypair,
     ) -> Result<Self> {
         Ok(Tx::Transfer(TransferTx::new(
-            from, to, amt, nonce, pi_in, out_from, out_to, keypair,
+            ledger, from, to, amt, nonce, pi_in, out_from, out_to, keypair,
         )?))
     }
 
     #[allow(dead_code)]
     pub fn verify(&self, ledger: &Ledger) -> Result<()> {
         match self {
+            Tx::Register(r) => r.verify(ledger),
             Tx::Transfer(tx) => tx.verify(ledger),
             Tx::Gov(g) => {
-                if g.proposer >= ledger.balances.len()
+                if g.proposer >= ledger.config.initial_balances.len()
+                    || g.proposer >= ledger.balances.len()
                     || g.epoch != ledger.governance.epoch
                     || g.epoch == u64::MAX
                 {
@@ -221,7 +318,7 @@ impl Tx {
                 let pk = ledger
                     .account_pubkey_bytes(g.proposer)
                     .ok_or(YourCoinError::InvalidAccount)?;
-                g.verify(&pk)?;
+                g.verify(ledger.genesis_id, &pk)?;
                 let voter = BlsKeypair::public_from_bytes(&pk)
                     .ok_or(YourCoinError::InvalidAccount)?
                     .to_bytes();

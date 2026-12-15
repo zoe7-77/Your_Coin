@@ -29,7 +29,7 @@ fn parent_id(ledger: &Ledger) -> Result<[u8; 32]> {
             &ledger.recycled,
             ledger.last_checked,
         ),
-        &ledger.config.initial_balances,
+        (&ledger.genesis_id, &ledger.owners),
         &ledger.config.initial_stakes,
         &ledger.config.kzg_params_hash,
         ledger.config.block_time_secs,
@@ -47,9 +47,9 @@ fn parent_id(ledger: &Ledger) -> Result<[u8; 32]> {
 
 type Id = [u8; 32];
 type Signatures = BTreeMap<usize, Vec<u8>>;
-const PREPARE: &[u8] = b"YourCoin/prepare/v2";
-const COMMIT: &[u8] = b"YourCoin/commit/v2";
-const ORIGIN: &[u8] = b"YourCoin/proposer/v2";
+const PREPARE: &[u8] = b"YourCoin/prepare/v3";
+const COMMIT: &[u8] = b"YourCoin/commit/v3";
+const ORIGIN: &[u8] = b"YourCoin/proposer/v3";
 const MAX_BODY: usize = 768 * 1024;
 
 fn invalid() -> YourCoinError {
@@ -494,6 +494,7 @@ pub async fn run_persistent_committee(
     let mut reconnect = Instant::now() + Duration::from_secs(3);
     let mut proposed = 0;
     let mut relay = 0;
+    let mut relayed = std::collections::HashSet::new();
     loop {
         let mut request_next = None;
         let mut incoming = None;
@@ -504,6 +505,17 @@ pub async fn run_persistent_committee(
                 if Instant::now()>=sync {
                     sync=Instant::now()+Duration::from_secs(1);
                     let peers:Vec<_>=node.swarm.connected_peers().copied().collect();
+                    if !peers.is_empty() {
+                        // Only relay signed spends and governance. New registrations go
+                        // through the receiving validator's authenticated RPC or wallet.
+                        let pending:Vec<_>=pool.lock().map_err(poisoned)?.iter()
+                            .filter(|t|!matches!(t,Tx::Register(_)) && !relayed.contains(t.signature()))
+                            .take(32).cloned().collect();
+                        for tx in pending {
+                            node.broadcast(P2PMessage::NewTx(encode(&tx)?));
+                            relayed.insert(tx.signature().to_vec());
+                        }
+                    }
                     for peer in peers {ask(&mut node,peer,height.saturating_add(1));}
                 }
                 if Instant::now()>=reconnect {
@@ -547,8 +559,19 @@ pub async fn run_persistent_committee(
                         }
                     }
                     Some(SwarmEvent::Behaviour(P2PEvent::Gossip(libp2p::gossipsub::Event::Message{message,..})))=>{
-                        let Ok(P2PMessage::Consensus(bytes))=decode(&message.data) else {continue};
-                        incoming=decode::<Wire>(&bytes).ok();
+                        match decode(&message.data) {
+                            Ok(P2PMessage::Consensus(bytes))=>incoming=decode::<Wire>(&bytes).ok(),
+                            Ok(P2PMessage::NewTx(bytes)) if bytes.len()<=65536=>{
+                                let Ok(tx @ (Tx::Transfer(_)|Tx::Gov(_)))=decode::<Tx>(&bytes) else {continue};
+                                let l=ledger.read().map_err(poisoned)?;
+                                if bytes.len()+8<=l.config.max_block_size && !relayed.contains(tx.signature()) && tx.verify(&l).is_ok(){
+                                    let mut q=pool.lock().map_err(poisoned)?;
+                                    if tx.enqueue(&mut q){relayed.insert(tx.signature().to_vec());}
+                                }
+                                continue;
+                            }
+                            _=>continue,
+                        }
                     }
                     _=>continue,
                 }
@@ -681,6 +704,7 @@ pub async fn run_persistent_committee(
         if let Some(save) = &persist {
             save(&next, txs)?;
         }
+        relayed.clear();
         height = next.current_round;
         safety = Safety {
             parent: parent_id(&next)?,
@@ -732,6 +756,7 @@ mod tests {
         .unwrap();
         let committee = Committee::new(&ledger, &public).unwrap();
         let queue = Mutex::new(VecDeque::from([Tx::Gov(GovProposal::for_epoch(
+            cfg.genesis_id(),
             1,
             0,
             "set_min_fee 7".into(),

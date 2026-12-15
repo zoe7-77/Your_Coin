@@ -23,13 +23,28 @@ const BLOCK_REWARD: u64 = 100;
 /// One vote per distinct configured BLS key on each proposed command.
 pub fn apply_batch(ledger: &mut Ledger, txs: &[Tx]) -> Vec<Tx> {
     let mut accepted = Vec::new();
+    // All transfer witnesses open against the parent. Apply debits sequentially,
+    // so duplicate nonces and insufficient funds still fail on the live state.
+    let parent = ledger.clone();
     for tx in txs {
-        if tx.verify(ledger).is_err() {
+        let base = if matches!(tx, Tx::Transfer(_)) {
+            &parent
+        } else {
+            &*ledger
+        };
+        if tx.verify(base).is_err() {
             continue;
         }
         match tx {
+            Tx::Register(r) => {
+                if ledger.register_owner(&r.public_key).is_err() {
+                    continue;
+                }
+            }
             Tx::Transfer(t) => {
-                if ledger.transfer(t.from, t.to, t.amt).is_err() {
+                if ledger.nonces[t.from].load(std::sync::atomic::Ordering::SeqCst) != t.nonce
+                    || ledger.pay(t.from, t.to, t.amt, t.fee).is_err()
+                {
                     continue;
                 }
                 ledger.nonces[t.from].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -79,7 +94,7 @@ pub fn apply_transactions(
     producer_idx: usize,
     votes: &mut HashMap<String, usize>,
 ) {
-    apply_batch(ledger, txs);
+    let accepted = apply_batch(ledger, txs);
     // Preserve the original public count API. Only the signed ledger state controls quorum.
     *votes = ledger
         .governance
@@ -87,7 +102,7 @@ pub fn apply_transactions(
         .iter()
         .map(|(cmd, keys)| (cmd.clone(), keys.len()))
         .collect();
-    if !txs.is_empty() && ledger.balances[Ledger::GENESIS_INDEX] >= BLOCK_REWARD {
+    if !accepted.is_empty() && ledger.balances[Ledger::GENESIS_INDEX] >= BLOCK_REWARD {
         if let Err(e) = ledger.transfer_from_genesis(producer_idx, BLOCK_REWARD) {
             log::error!("block reward failed: {:?}", e);
         }

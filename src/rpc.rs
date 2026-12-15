@@ -14,7 +14,7 @@ async fn handle_request(
     ledger: Arc<RwLock<Ledger>>,
     tx_pool: Arc<Mutex<VecDeque<Tx>>>,
     api_key: String,
-    reg: Arc<RegistrationTracker>,
+    _reg: Arc<RegistrationTracker>,
     store: Storage,
 ) -> Result<Response<Body>, hyper::Error> {
     match (req.method(), req.uri().path()) {
@@ -149,14 +149,9 @@ async fn handle_request(
                         .iter()
                         .map(|n| n.load(Ordering::SeqCst))
                         .collect();
-                    let accounts: Vec<_> = led
-                        .config
-                        .initial_balances
-                        .iter()
-                        .map(|(pk, _)| pk.to_ascii_lowercase())
-                        .collect();
+                    let accounts = led.owners();
                     let state = serde_json::json!({"chain":led.config.chain_name,"height":led.current_round,
-                        "accounts":accounts,"balances":led.balances,"nonces":nonces,
+                        "chain_id":led.genesis_id(),"fee":led.config.min_fee,"fee_display":led.config.min_fee.to_string(),"accounts":accounts,"balances":led.balances,"nonces":nonces,
                         "display":led.balances.iter().map(u64::to_string).collect::<Vec<_>>(),
                         "kzg_hash":led.config.kzg_params_hash,"commitment":hex::encode(buf)});
                     return Ok(Response::builder()
@@ -174,68 +169,7 @@ async fn handle_request(
             }
             Ok(Response::new(Body::from(hex::encode(buf))))
         }
-        (&Method::POST, "/register") => {
-            use std::net::SocketAddr;
-            if !ledger
-                .read()
-                .is_ok_and(|l| l.config.initial_stakes.is_empty())
-            {
-                return Ok(Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body(Body::from("local registration disabled for validators"))
-                    .unwrap());
-            }
-            let ip = req
-                .extensions()
-                .get::<SocketAddr>()
-                .map(|addr| addr.ip().to_string())
-                .unwrap_or_else(|| "0.0.0.0".to_string());
-            let reward = match reg.register(ip.as_str()) {
-                Some(r) => r,
-                None => {
-                    return Ok(Response::builder()
-                        .status(StatusCode::FORBIDDEN)
-                        .body(Body::from("ip limit"))
-                        .unwrap())
-                }
-            };
-            let idx = {
-                let mut led = match ledger.write() {
-                    Ok(l) => l,
-                    Err(_) => {
-                        return Ok(Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(Body::from("ledger lock"))
-                            .unwrap());
-                    }
-                };
-                match led.create_account_from_genesis(reward) {
-                    Ok(i) => {
-                        if let Err(e) = store.save_accounts(&led) {
-                            log::error!("[RPC] save accounts failed: {e:?}");
-                            return Ok(Response::builder()
-                                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                                .body(Body::from("storage error"))
-                                .unwrap());
-                        }
-                        i
-                    }
-                    Err(_) => {
-                        return Ok(Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(Body::from("ledger error"))
-                            .unwrap());
-                    }
-                }
-            };
-            if let Err(e) = reg.save_to_storage(&store) {
-                log::error!("[RPC] save registration failed: {:?}", e);
-            }
-            let body =
-                serde_json::to_vec(&serde_json::json!({"account": idx, "reward": reward})).unwrap();
-            Ok(Response::new(Body::from(body)))
-        }
-        (&Method::POST, "/transfer" | "/governance") => {
+        (&Method::POST, "/transfer" | "/governance" | "/register") => {
             use subtle::ConstantTimeEq;
             let authorized = req
                 .headers()
@@ -249,6 +183,7 @@ async fn handle_request(
                     .body(Body::from("unauthorized"))
                     .unwrap());
             }
+            let register = req.uri().path() == "/register";
             let governance = req.uri().path() == "/governance";
             let mut body = req.into_body();
             let mut whole = Vec::new();
@@ -262,7 +197,9 @@ async fn handle_request(
                 }
                 whole.extend_from_slice(&chunk);
             }
-            let parsed = if governance {
+            let parsed = if register {
+                serde_json::from_slice(&whole).map(Tx::Register)
+            } else if governance {
                 serde_json::from_slice::<GovProposal>(&whole).map(Tx::Gov)
             } else {
                 serde_json::from_slice::<TransferTx>(&whole).map(Tx::Transfer)
@@ -298,17 +235,12 @@ async fn handle_request(
             }
             match tx_pool.lock() {
                 Ok(mut p) => {
-                    if let Tx::Gov(g) = &tx {
-                        if p.iter()
-                            .any(|t| matches!(t,Tx::Gov(prev) if prev.sig == g.sig))
-                        {
-                            return Ok(Response::builder()
-                                .status(StatusCode::CONFLICT)
-                                .body(Body::from("duplicate vote"))
-                                .unwrap());
-                        }
+                    if !tx.enqueue(&mut p) {
+                        return Ok(Response::builder()
+                            .status(StatusCode::CONFLICT)
+                            .body(Body::from("duplicate or full pool"))
+                            .unwrap());
                     }
-                    p.push_back(tx)
                 }
                 Err(_) => {
                     return Ok(Response::builder()
@@ -395,7 +327,7 @@ mod tests {
                 store.clone(),
             )
         };
-        let mut vote = GovProposal::new(0, "set_min_fee 3".into(), &key);
+        let mut vote = GovProposal::new(cfg.genesis_id(), 0, "set_min_fee 3".into(), &key);
         assert_eq!(
             send(&vote, "bad").await.unwrap().status(),
             StatusCode::UNAUTHORIZED

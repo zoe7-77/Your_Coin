@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .map(|s| s.parse::<usize>())
         .transpose()?
-        .unwrap_or(64);
+        .unwrap_or(1024);
     let path = args.next().unwrap_or_else(|| "kzg_params.bin".into());
     if degree < 2 || args.next().is_some() {
         return Err("Usage: gen_params [degree >= 2] [new output file]".into());

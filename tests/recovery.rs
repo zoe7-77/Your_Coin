@@ -75,11 +75,13 @@ impl Peer {
     }
 
     fn enqueue(&self, keys: &[BlsKeypair], epoch: u64) {
+        let id = self.ledger.read().unwrap().genesis_id();
         self.queue
             .lock()
             .unwrap()
             .extend(keys.iter().take(3).enumerate().map(|(i, k)| {
                 Tx::Gov(GovProposal::for_epoch(
+                    id,
                     i + 1,
                     epoch,
                     format!("set_min_fee {}", epoch + 1),

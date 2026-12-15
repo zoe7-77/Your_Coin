@@ -65,7 +65,9 @@ pub fn transfer(to: usize, amt: u64) -> Result<Vec<u8>, JsError> {
         next.transfer(SENDER, to, amt)?;
         let from_proof = Witness::from_proof(&next.gen_witness(SENDER)?, SENDER)?;
         let to_proof = Witness::from_proof(&next.gen_witness(to)?, to)?;
-        let tx = Tx::new(SENDER, to, amt, nonce, input, from_proof, to_proof, &w.key)?;
+        let tx = Tx::new(
+            ledger, SENDER, to, amt, nonce, input, from_proof, to_proof, &w.key,
+        )?;
         tx.verify(ledger)?;
         let bytes = bincode::serialize(&tx)?;
         next.nonces[SENDER].fetch_add(1, Ordering::SeqCst);
@@ -82,6 +84,8 @@ pub struct NodeWallet {
 
 #[derive(serde::Deserialize)]
 struct Snapshot {
+    chain_id: [u8; 32],
+    fee: u64,
     balances: Vec<u64>,
     accounts: Vec<String>,
     nonces: Vec<u64>,
@@ -103,6 +107,13 @@ impl NodeWallet {
 
     pub fn public_key(&self) -> String {
         hex::encode(self.key.public_bytes())
+    }
+
+    pub fn register(&self, json: &str) -> Result<String, JsError> {
+        let s: Snapshot = serde_json::from_str(json)?;
+        Ok(serde_json::to_string(&crate::tx::Registration::new(
+            s.chain_id, &self.key,
+        ))?)
     }
 
     // Parse the original JSON in Rust to preserve the exact 64-bit balance and nonce.
@@ -127,7 +138,9 @@ impl NodeWallet {
             .into_iter()
             .zip(s.balances.iter().copied())
             .collect();
-        let ledger = Ledger::new(s.balances, &cfg)?;
+        cfg.min_fee = s.fee;
+        let mut ledger = Ledger::new(s.balances, &cfg)?;
+        ledger.genesis_id = s.chain_id;
         let mut root = Vec::new();
         ledger
             .commitment
@@ -140,8 +153,9 @@ impl NodeWallet {
         ledger.nonces[from].store(nonce, Ordering::SeqCst);
         let input = Witness::from_proof(&ledger.gen_witness(from)?, from)?.to_bytes()?;
         let mut next = ledger.clone();
-        next.transfer(from, to, amount)?;
+        next.pay(from, to, amount, s.fee)?;
         let tx = Tx::new(
+            &ledger,
             from,
             to,
             amount,

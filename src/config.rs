@@ -88,12 +88,14 @@ impl Default for Config {
             archive_listen: "/ip4/0.0.0.0/tcp/4001".into(),
             archive_boot_nodes: vec![],
             kzg_params_path: "kzg_params.bin".into(),
-            kzg_params_hash: "7798a9c3b9b3787ac50f8e0d0f9f5eb6b8b5528015b092bb39dd7352ef22ae1d".into(),
+            kzg_params_hash: "290df373d4df61c02ae33aafa43f208d1b69fa1d90c8be2745798d4ab8c88a03".into(),
             log_level: "info".into(),
             metrics_port: 9100,
             data_dir: "data".into(),
             vrf_threshold: 1.0,
-            vrf_win_limit: 1,
+            // Rotation already restricts the proposer. Allow even a single
+            // validator to produce every slot in a 100-slot window.
+            vrf_win_limit: 100,
             auto_lock_secs: 60,
             max_known_addrs: 10_000,
             gossip_heartbeat_secs: 1,
@@ -105,6 +107,55 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Hash the consensus inputs only. Ports, paths and RPC secrets are node-local.
+    pub fn genesis_id(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let bytes = bincode::serialize(&(
+            b"YourCoin/genesis/v3",
+            &self.chain_name,
+            self.genesis_time,
+            &self.initial_balances,
+            &self.initial_stakes,
+            &self.validator_vrf_keys,
+            &self.kzg_params_hash,
+            self.block_time_secs,
+            self.max_block_size,
+            self.min_fee,
+            self.vrf_threshold,
+            self.vrf_win_limit,
+        ))
+        .expect("fixed genesis schema");
+        Sha256::digest(bytes).into()
+    }
+
+    /// Node startup requires an unspendable pool and unique, canonical account keys.
+    pub fn validate_genesis(&self) -> Result<()> {
+        if self
+            .initial_balances
+            .first()
+            .is_none_or(|v| v.0 != "00".repeat(48))
+            || self.chain_name.trim().is_empty()
+            || self.kzg_params_hash.len() != 64
+        {
+            return Err(YourCoinError::ConfigError(
+                "invalid genesis pool, chain name or KZG hash".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (addr, _) in self.initial_balances.iter().skip(1) {
+            let bytes = hex::decode(addr).map_err(|_| YourCoinError::InvalidAccount)?;
+            if bytes.len() != 48
+                || blst::min_pk::PublicKey::key_validate(&bytes).is_err()
+                || !seen.insert(bytes)
+            {
+                return Err(YourCoinError::ConfigError(
+                    "invalid or duplicate genesis owner".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Validate configuration for port conflicts and sensible values
     pub fn validate(&self) -> Result<()> {
         if self.p2p_port == self.rpc_port

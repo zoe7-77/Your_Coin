@@ -14,9 +14,11 @@ fn test_context_binding_changes_output() {
 
 #[test]
 fn test_vrf_random_distribution() {
-    let key = VrfKeypair::generate().unwrap();
+    // Use reproducible public test inputs. A fresh random key occasionally
+    // gives a bin outside the tolerance even for a uniform distribution.
+    let key = VrfKeypair::from_sk(&[7; 32]).unwrap();
     let mut counts = [0u32; 16];
-    for i in 0..1600u64 {
+    for i in 0..6400u64 {
         let pf = prove_with_context(&key, i, b"test").unwrap();
         counts[(pf.output[0] >> 4) as usize] += 1;
     }

@@ -108,7 +108,8 @@ fn test_archive_rewards_and_penalties() {
 
 #[test]
 fn test_full_registration_flow() {
-    let (cfg, _tmp) = gen_temp_config();
+    let (mut cfg, _tmp) = gen_temp_config();
+    cfg.initial_balances = vec![("00".repeat(48), 1_000_000)];
     let store_dir = tempfile::tempdir().unwrap();
     let storage = Storage::open(store_dir.path()).unwrap();
     let mut ledger = Ledger::new_with_store(vec![1_000_000], Some(&storage), &cfg).unwrap();

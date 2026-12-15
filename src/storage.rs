@@ -85,6 +85,39 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn restore_owners(&self, ledger: &mut crate::Ledger) -> Result<()> {
+        let bytes = self.read_record(b"owners-v3")?.ok_or_else(|| {
+            YourCoinError::StorageError(
+                "legacy snapshot lacks owner binding; use a fresh v3 data directory".into(),
+            )
+        })?;
+        let (id, owners): ([u8; 32], Vec<String>) =
+            bincode::deserialize(&bytes).map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+        if id != ledger.genesis_id
+            || !owners.starts_with(&ledger.owners)
+            || owners.len() != ledger.balances.len()
+        {
+            return Err(YourCoinError::StorageError(
+                "genesis or account registry mismatch".into(),
+            ));
+        }
+        let mut seen: std::collections::HashSet<_> = ledger.owners.iter().collect();
+        for pk in &owners[ledger.owners.len()..] {
+            let bytes = hex::decode(pk).map_err(|_| YourCoinError::InvalidAccount)?;
+            if pk != &hex::encode(&bytes)
+                || bytes.len() != 48
+                || !seen.insert(pk)
+                || blst::min_pk::PublicKey::key_validate(&bytes).is_err()
+            {
+                return Err(YourCoinError::StorageError(
+                    "invalid registered owner".into(),
+                ));
+            }
+        }
+        ledger.owners = owners;
+        Ok(())
+    }
+
     pub fn commit(
         &self,
         ledger: &crate::Ledger,
@@ -97,10 +130,24 @@ impl Storage {
             .iter()
             .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
             .collect();
-        if ledger.balances.len() != nonces.len() {
+        if ledger.balances.len() != nonces.len() || ledger.owners.len() != nonces.len() {
             return Err(YourCoinError::StorageError("account count mismatch".into()));
         }
+        if let Some(previous) = self.read_record(b"owners-v3")? {
+            let (id, owners): ([u8; 32], Vec<String>) = bincode::deserialize(&previous)
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+            if ledger.genesis_id != id || !ledger.owners.starts_with(&owners) {
+                return Err(YourCoinError::StorageError(
+                    "cannot reassign an account".into(),
+                ));
+            }
+        }
         let mut batch = sled::Batch::default();
+        batch.insert(
+            b"owners-v3",
+            bincode::serialize(&(ledger.genesis_id, &ledger.owners))
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
+        );
         if let Some(bytes) = certificate {
             batch.insert(format!("cert/{}", ledger.current_round).as_bytes(), bytes);
             batch.remove(b"vote-lock");

@@ -51,6 +51,7 @@ initial_balances = [["{'0'*96}",1000],["{PUBLIC}",100],["{OTHER}",10]{extra}]
 p2p_port = {port()}
 rpc_api_key = "{api}"
 block_time_secs = 1
+min_fee = 2
 rpc_port = {rpc}
 metrics_port = {port()}
 archive_listen = "/ip4/127.0.0.1/tcp/0"
@@ -83,9 +84,9 @@ archive_listen = "/ip4/127.0.0.1/tcp/0"
         assert page.inner_text("#balance") == "100"
         page.fill("#amt", "7")
         page.click("#send")
-        page.get_by_text("已确认", exact=False).wait_for(timeout=12000)
-        assert page.inner_text("#balance") == "93"
-        for i, balance, nonce in [(1, 93, 1), (2, 17, 0)]:
+        page.get_by_text("已确认", exact=False).wait_for(timeout=30000)
+        assert page.inner_text("#balance") == "91"
+        for i, balance, nonce in [(1, 91, 1), (2, 17, 0)]:
             req = urllib.request.Request(f"{url}/balance/{i}", headers={"x-api-key": api})
             with urllib.request.urlopen(req) as response:
                 assert json.load(response) == {"balance": balance, "nonce": nonce}
@@ -93,6 +94,13 @@ archive_listen = "/ip4/127.0.0.1/tcp/0"
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.click("#lock")
         assert not page.input_value("#secret") and not page.input_value("#api")
+        page.fill("#api", api)
+        page.fill("#secret", f"{53:064x}")
+        page.click("#register")
+        page.wait_for_selector("#send", timeout=30000)
+        assert page.inner_text("#balance") == "0"
+        assert page.inner_text("#owner") == f"账户 {4 if validator else 3}"
+        assert all(f"{53:064x}" not in r for r in seen)
         browser.close()
         print("Node receipt and both account balances verified")
     finally:

@@ -48,7 +48,7 @@ fn test_governance_updates_config() {
     cfg.initial_balances = vec![(hex::encode(kp.public_bytes()), 1000)];
     let mut ledger = Ledger::new(vec![1000u64], &cfg).unwrap();
     let cmd = "set_min_fee 10".to_string();
-    let tx1 = Tx::Gov(GovProposal::new(0, cmd.clone(), &kp));
+    let tx1 = Tx::Gov(GovProposal::new(cfg.genesis_id(), 0, cmd.clone(), &kp));
     let mut votes = HashMap::new();
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert_eq!(ledger.config.min_fee, 10);
@@ -63,12 +63,18 @@ fn test_governance_vrf_params() {
     let mut votes = HashMap::new();
 
     let cmd1 = "set_vrf_threshold 0.25".to_string();
-    let tx1 = Tx::Gov(GovProposal::new(0, cmd1.clone(), &kp));
+    let tx1 = Tx::Gov(GovProposal::new(cfg.genesis_id(), 0, cmd1.clone(), &kp));
     apply_transactions(&mut ledger, &[tx1], 0, &mut votes);
     assert!((ledger.config.vrf_threshold - 0.25).abs() < f64::EPSILON);
 
     let cmd2 = "set_vrf_win_limit 5".to_string();
-    let t3 = Tx::Gov(GovProposal::for_epoch(0, 1, cmd2.clone(), &kp));
+    let t3 = Tx::Gov(GovProposal::for_epoch(
+        cfg.genesis_id(),
+        0,
+        1,
+        cmd2.clone(),
+        &kp,
+    ));
     apply_transactions(&mut ledger, &[t3], 0, &mut votes);
     assert_eq!(ledger.config.vrf_win_limit, 5);
 }
@@ -85,9 +91,22 @@ fn authenticated_quorum_survives_restart_and_rejects_replays() {
     let dir = tempfile::tempdir().unwrap();
     let store = Storage::open(dir.path()).unwrap();
     let mut ledger = Ledger::new(vec![100; 4], &cfg).unwrap();
-    let vote = |i: usize| Tx::Gov(GovProposal::new(i, "set_min_fee 7".into(), &keys[i]));
-    let forged = Tx::Gov(GovProposal::new(1, "set_min_fee 7".into(), &keys[0]));
+    let vote = |i: usize| {
+        Tx::Gov(GovProposal::new(
+            cfg.genesis_id(),
+            i,
+            "set_min_fee 7".into(),
+            &keys[i],
+        ))
+    };
+    let forged = Tx::Gov(GovProposal::new(
+        cfg.genesis_id(),
+        1,
+        "set_min_fee 7".into(),
+        &keys[0],
+    ));
     let bad = Tx::Gov(GovProposal::new(
+        cfg.genesis_id(),
         1,
         "set_block_time_secs 0".into(),
         &keys[1],
@@ -151,10 +170,18 @@ async fn two_validators_commit_only_after_both_sign() {
     let txs: VecDeque<_> = keys
         .iter()
         .enumerate()
-        .map(|(i, k)| Tx::Gov(GovProposal::new(i + 1, "set_min_fee 17".into(), k)))
+        .map(|(i, k)| {
+            Tx::Gov(GovProposal::new(
+                cfg.genesis_id(),
+                i + 1,
+                "set_min_fee 17".into(),
+                k,
+            ))
+        })
         .collect();
     let pool = Arc::new(Mutex::new(txs));
     let mut tasks = vec![];
+    let slots = Arc::new(Mutex::new(Vec::new()));
     for (i, mut node) in nodes.into_iter().enumerate() {
         if i == 1 {
             sleep(Duration::from_secs(3)).await;
@@ -170,6 +197,7 @@ async fn two_validators_commit_only_after_both_sign() {
         };
         let signer = keys[i].clone();
         let committee = [keys[0].public, keys[1].public];
+        let history = slots.clone();
         tasks.push(tokio::spawn(async move {
             run_committee(
                 node,
@@ -180,14 +208,22 @@ async fn two_validators_commit_only_after_both_sign() {
                 i + 1,
                 &committee,
                 None,
-                None,
+                Some(Box::new(move |ledger, _| {
+                    if i == 0 {
+                        history.lock().unwrap().push(ledger.chain.slot);
+                    }
+                    Ok(())
+                })),
             )
             .await
             .unwrap()
         }));
     }
     timeout(Duration::from_secs(14), async {
-        while !ledgers.iter().all(|l| l.read().unwrap().current_round == 1) {
+        while !ledgers
+            .iter()
+            .all(|l| l.read().unwrap().config.min_fee == 17)
+        {
             sleep(Duration::from_millis(100)).await;
         }
     })
@@ -196,10 +232,23 @@ async fn two_validators_commit_only_after_both_sign() {
     for task in tasks {
         task.abort();
     }
+    let tip = ledgers[0].read().unwrap().chain.tip;
     for l in ledgers {
         let l = l.read().unwrap();
         assert_eq!(l.config.min_fee, 17);
-        assert_eq!(l.balances, [900, 190, 90]);
+        assert_eq!(l.chain.tip, tip);
+        // Votes can arrive together or in successive blocks. Reconstruct
+        // every proposer reward from the slots actually committed.
+        let committed = slots.lock().unwrap();
+        assert!((1..=2).contains(&committed.len()));
+        assert_eq!(l.current_round, committed.len() as u64);
+        let mut expected = [1000, 90, 90];
+        for slot in committed.iter() {
+            let producer = 1 + ((slot / cfg.block_time_secs) % 2) as usize;
+            expected[0] -= 100;
+            expected[producer] += 100;
+        }
+        assert_eq!(l.balances, expected);
         assert_eq!(l.stakes, [0, 10, 10]);
     }
     assert!(pool.lock().unwrap().is_empty());

@@ -24,9 +24,10 @@ output{display:block;overflow-wrap:anywhere;margin:10px 0}code{overflow-wrap:any
 <label>BLS 私钥<input type="password" autocomplete="off" id="secret" spellcheck="false" placeholder="64 位十六进制字符"></label>
 <small>仅使用自己信任的节点页面。私钥仅用于浏览器本地签名，60 秒无操作后锁定。</small>
 <button id="connect">连接当前节点</button>
+<button class="link" id="register">用此密钥注册零余额账户</button>
 </div>
 <div id="account" hidden>
-<section><span id="owner">账户 1</span> · 可用余额<strong id="balance">加载中…</strong><span id="height"></span></section>
+<section><span id="owner">账户 1</span> · 可用余额<strong id="balance">加载中…</strong><span id="height"></span> · 手续费 <span id="fee">0</span></section>
 <button class="link" id="refresh" hidden>刷新节点余额</button>
 <form>
 <label>收款账户编号<input id="to" inputmode="numeric" value="2" required></label>

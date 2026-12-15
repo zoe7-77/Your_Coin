@@ -1,100 +1,27 @@
-# YourCoin: Minimal Constant-State Ledger Cryptocurrency
+# YourCoin
 
-> **Dynamic Vector Commitment (DVC) + BLS Aggregate Signatures + VRF Lottery**
-> Constant-state ledger storage, global sync in seconds, decentralized, energy-efficient, and ultra-lightweight.
+Experimental Rust ledger with KZG balance witnesses, BLS signatures and a fixed validator committee. [中文说明](#yourcoin-实验性账本)
 
----
+**v3 requires a fresh test network.** Preserve your old binaries, KZG parameters, configuration and database. Use separate test keys and storage. There is no automatic balance migration.
 
-## Why Not Bitcoin? — Comparative Advantages over Bitcoin
+## Core principles
 
-| Aspect                    | Bitcoin                                              | YourCoin (This Solution)                                      |
-| ------------------------- | ---------------------------------------------------- | ------------------------------------------------------------- |
-| **Node Storage**          | >500GB, grows linearly                               | <3MB (prunable), extremely slow linear growth                 |
-| **Sync Speed**            | New node sync takes hours to days                    | Global sync completes in just seconds                         |
-| **Energy Use**            | PoW, high energy, 10 mins/block                      | VRF+BLS consensus, ultra-low power, 1-2s finality             |
-| **Signature Efficiency**  | Each transaction needs individual ECDSA verification | BLS aggregation, highly efficient verification                |
-| **Light Node Capability** | SPV needs full node help, high barrier               | Users hold witnesses, light nodes can independently verify    |
-| **Programmability**       | Limited scripting, complex features need Layer 2     | Native multisig, HTLCs, etc., on DVC                          |
-| **Economic Incentives**   | Mining/fees go to miners                             | Bookkeeping, voting, archiving rewards are system-distributed |
-| **Scalability**           | Limited by block size and UTXO                       | Constant storage/compute, supports elastic scaling            |
-
-> **YourCoin is ultra-lightweight, energy-efficient, fast-syncing, and low-barrier**—ideal for resource-constrained or rapid-launch scenarios.
-
----
-
-## Core Principles
-
-### 1. Dynamic Vector Commitment (DVC)
-
-* Commits the entire balance array into a single group element `C`, using constant storage.
-* Each transaction carries "old witness + new witness," requiring no local ledger lookup—stateless verification throughout.
-* KZG-DVC updates/opening only need 2 pairings + O(logN) hashes, with fast verification and batchable witnesses.
-
-### 2. BLS Aggregate Signatures
-
-* All block/vote signatures are aggregated into a constant-size (96B) value—one verification for all signers.
-* High computational efficiency, bandwidth-saving, and perfect for large-scale distributed deployment.
-
-### 3. VRF Lottery Consensus
-
-* The fixed genesis committee rotates proposers. A VRF proof gates proposal eligibility.
-* 1–2s finality, no PoW, ultra-low energy use, strong decentralization.
-
----
+* A KZG commitment summarizes the balance vector. Nodes retain balances, owner keys, nonces and historical certificates. An individual witness has fixed size, while storage grows with accounts and blocks.
+* Every transfer carries an input witness and two output witnesses. Validators check proofs against the block's opening state, then apply debits and nonces sequentially.
+* Committee members rotate by slot. A VRF proof bound to the parent and validator key gates each proposal. Validators verify individual BLS signatures in two voting phases. The aggregate signature helpers are separate from this protocol.
 
 ## Ledger Structure and Incentive Mechanism
 
 * **Genesis Account:** Initializes with 60 trillion coins, used only for system distributions (not user operations).
 * **Initial Accounts:** Two accounts, each with 25 million coins (e.g., for project founders).
-* **Registration Rewards:** First 100k accounts each receive 100k coins, rewards decay after, preventing sybil attacks.
-* **Annual Inflation:** 2 trillion new coins minted each year to genesis, batch rewarded to voters/bookkeepers.
-* **Block/Vote/Archive Rewards:** 100/1000/100 coins respectively, all paid from genesis.
-* **Archive Penalty:** Failed archiving deducts 100 coins, returned to genesis.
-* **Staking/Slashing:** Accounts may stake to participate; misbehavior is slashed, rewards go to genesis.
-* **IP Registration Limit:** 1 registration per IP; after 1,000 unique IPs, new registrations unlock—strong anti-sybil.
-* **Idle Recycling:** Accounts inactive for 50 years are recycled, balances returned to genesis, addresses prioritized for new users.
+* **Registration** requires a BLS signature and creates an empty account with a permanent index. Neither IP rewards nor automatic reclamation are active.
+* **Fees and rewards** Senders pay the block's opening minimum fee to the pool. A certified block pays 100 units to its proposer if the pool can cover it. Annual inflation, voting rewards and slashing remain experimental helpers.
 
 ---
 
-## Ledger Data Structures and Sync Flow
+## Synchronization and limits
 
-* **Block Header** (≤256B)
-
-  ```
-  round: 8B
-  C_root: 48B    # Latest DVC commitment
-  tx_digest: 32B # Transaction digest
-  agg_sig: 96B   # BLS aggregate signature
-  vrf_proof: 32B # VRF lottery proof
-  ```
-
-* **Transaction Body** is stored externally via IPFS/DHT, header only keeps the CID.
-  Tracking headers alone enables validation of all balances, saving space and bandwidth.
-
-* **Sync Flow**
-
-  1. New node downloads the latest K headers (including C\_root).
-  2. Samples N historical transactions, fetches bodies+witnesses from archive nodes, finishes lightweight sync in seconds.
-  3. Full nodes continuously pull bodies and verify signatures; light nodes need only C\_root and local witness.
-
----
-
-## Anti-Spam and Fees
-
-* Zero fees: Every transaction requires a witness, so packet size >200B, naturally suppressing spam.
-* For stricter control: Optionally require 8ms PoW or burn coins per transaction to keep incentives neutral.
-
----
-
-## Performance and Resource Requirements
-
-| Metric            | Per-transaction/node cost     |
-| ----------------- | ----------------------------- |
-| Verification Time | 2 pairings + 5 hashes ≈ 0.5ms |
-| Broadcast         | Header 256B + body 200B       |
-| Node Storage      | Only 10,000 headers ≈ 2.5MB   |
-
----
+Each full node requests the next missing certified block, verifies the proposer and votes, and replays the transactions before committing. The optional archive does not replace local history. The RPC transaction queue holds at most 1,024 entries and rejects duplicate signatures. The bundled test setup supports 1,024 account positions. This release makes no WAN latency, throughput or storage guarantees.
 
 ## Project Structure & Module Overview
 
@@ -119,9 +46,11 @@ This is an experimental ledger. Use test keys and fresh data directories. The pe
 
 Local mode runs the wallet or a headless transaction processor. Setting `initial_stakes` disables the local producer. For each validator run `your_coin_bin --validator-public < /protected/validator.hex` with its own 32-byte hex BLS secret. Configure BLS keys in `initial_balances` and compressed `validator_vrf_keys` in stake order. Use the desktop signer or `your_coin_bin --validator-stdin < /protected/validator.hex`. Keep clocks synchronized and use identical genesis settings, independent storage and reachable TCP boot peers.
 
-Protocol v2 requires strictly more than two thirds of distinct validators for prepare and commit. Reconnecting peers replay certified blocks in order. History grows with the chain. Back up old data and start a fresh test network when upgrading from unsigned history. This experimental protocol assumes fewer than one third Byzantine validators and eventual connectivity. It has no formal audit or public WAN benchmark.
+Protocol v3 requires strictly more than two thirds of distinct validators for prepare and commit. Reconnecting peers replay certified blocks in order. History grows with the chain. Back up v1/v2 data and start a **new test network**. There is no automatic migration. The v3 test KZG setup supports 1,024 positions including the pool. It was generated locally without a multiparty ceremony. This experimental protocol assumes fewer than one third Byzantine validators and eventual connectivity. It has no formal audit or public WAN benchmark.
 
 Build with `./web/build.sh` and run the node from the repository root. Open `http://127.0.0.1:31002/wallet/` with a trusted node, a private RPC API key and an existing test account. The browser signs locally and checks receipts via same-origin RPC.
+
+Submit a BLS-signed `Registration::new(ledger.genesis_id(), &key)` as JSON to authenticated `POST /register` or register in the node wallet. Wait for your public key to appear in `GET /wallet/state`. Transfers sign the network identity, recipient key and fee. Transfers in a single block use one pre-state for witness verification, with sequential nonce and balance checks. After another block changes the root, refresh the wallet before signing again.
 
 Read the governance epoch with authenticated `GET /governance`. Submit a JSON-encoded `GovProposal::for_epoch` to `POST /governance`. Old command-only signatures are incompatible. Voting counts distinct valid genesis keys, with a two-thirds threshold rounded up.
 
@@ -136,7 +65,7 @@ cargo run --bin your_coin_bin
 
 * On first launch, import an existing BLS key or generate a new one (memory only, not written to disk).
 * Data auto-saved in `data/`, each block auto-backed-up to `data/backup/`.
-* Archive data uses a built-in DHT; supports IPFS sharding and auto-recovery.
+* Optional DHT archiving requires peers.
 * KZG params specified via `kzg_params.bin`; regenerate to expand account capacity.
 * Network params adjustable (see `config.toml`).
 
@@ -166,9 +95,9 @@ cargo run --bin your_coin_bin
 
 | Risk                      | Solution                                                              |
 | ------------------------- | --------------------------------------------------------------------- |
-| Witness expiration        | Wallet auto-refreshes via O(logN) hash                                |
+| Witness expiration        | Refresh state and sign again                                |
 | Data availability         | IPFS + Reed-Solomon sharding, archive rewards                         |
-| KZG trusted setup         | MPC ceremony or Halo-KZG (transparent setup)                          |
+| KZG trusted setup         | A future multiparty ceremony                          |
 | VRF weight centralization | Low-barrier staking + VRF draw frequency control + dynamic thresholds |
 
 ---
@@ -206,7 +135,7 @@ A minimal cryptocurrency using \[Dynamic Vector Commitment (DVC) + BLS aggregate
 
 ## Core Features
 
-* Ledger compressed into a single commitment root, constant storage
+* Fixed-size commitment to the balance vector
 * Each transaction self-contained with witness, stateless verification
 * No mining, VRF lottery + BLS aggregate consensus
 * Full/light nodes can join at any time
@@ -237,10 +166,10 @@ The `config.kzg_params_path` option points to the KZG trusted setup file; the re
 To regenerate parameters, run:
 
 ```bash
-cargo run --locked --bin gen_params -- 64 new_params.bin
+cargo run --locked --bin gen_params -- 1024 new_params.bin
 ```
 
-The arguments are the maximum polynomial degree (default 64, minimum 2) and a **new** file path (default `kzg_params.bin`). Existing files are never overwritten. Use a power of two covering the account count. For a new development network, distribute the same file to all nodes and set `kzg_params_path` and `kzg_params_hash` to its path and printed SHA-256. Changing parameters invalidates existing commitments.
+The arguments are the maximum polynomial degree (default 1024, minimum 2) and a **new** file path (default `kzg_params.bin`). Existing files are never overwritten. Use a power of two covering the account count. For a new development network, distribute the same file to all nodes and set `kzg_params_path` and `kzg_params_hash` to its path and printed SHA-256. Changing parameters invalidates existing commitments.
 
 ### P2P Network Tuning
 
@@ -291,103 +220,26 @@ cargo test test_end_to_end_transfer_and_archive -- --ignored
 
 
 
-# YourCoin：极简常数状态账本数字货币
+# YourCoin 实验性账本
 
-> **Dynamic Vector Commitment (DVC) + BLS聚合签名 + VRF抽签**
-> 账本状态恒定存储，全网同步数秒完成，去中心化、高能效、极致轻量。
-
-
-
-## 为什么不是比特币？——与比特币的对比优势
-
-| 维度        | 比特币               | YourCoin（本方案）         |
-| --------- | ----------------- | --------------------- |
-| **节点存储**  | >500GB 持续线性增长     | <3MB 可裁剪，极慢线性增长       |
-| **同步速度**  | 新节点同步需数小时\~数天     | 全网同步只需几秒              |
-| **能耗**    | PoW高能耗，10分钟/块     | VRF+BLS共识，能耗极低，1-2秒终局 |
-| **签名效率**  | 每笔需独立ECDSA验签      | BLS聚合签名，验证高效          |
-| **轻节点能力** | SPV需全节点协助，门槛较高    | 用户自持见证，轻节点独立验证        |
-| **可编程性**  | 脚本有限，复杂功能需Layer 2 | 可在DVC上原生多签、HTLC等      |
-| **经济激励**  | 挖矿激励/手续费分矿工       | 记账、投票、归档激励由系统分发       |
-| **扩容性**   | 受区块体积和UTXO约束      | 存储、计算常数级别，支持弹性扩容      |
-
-> **YourCoin主打极致轻量、能效高、同步快、用户门槛低**，适合资源受限或需要极快启动的场景。
-
-
+**v3 需要新建测试网。** 保留旧版本程序、配置、KZG 参数和数据库备份，使用独立的测试密钥和数据目录。旧网余额不会自动迁移。
 
 ## 核心原理
 
-### 1. 动态向量承诺（DVC）
-
-* 将所有余额数组一次性承诺为一个群元素`C`，常数空间存储。
-* 每笔转账携带“旧见证+新见证”，无需节点本地查账本，全程无状态校验。
-* KZG-DVC更新/开盒只需2次pairing+O(logN)哈希，验证极快，见证可批量聚合。
-
-### 2. BLS聚合签名
-
-* 所有区块/投票签名聚合为常数大小（96B），1次验证判定全体签名有效。
-* 计算高效，节省带宽，非常适合大规模分布式部署。
-
-### 3. VRF抽签共识
-
-* 创世委员会按时间槽轮换提议者，通过绑定的 VRF 公钥验证提议资格。
-* 1\~2秒终局，无需PoW，能耗极低，去中心化强。
-
-
+* KZG 承诺将余额向量表示为一个群元素，单个账户证明大小固定。节点仍保留完整余额、公钥、nonce 和历史证书，存储量随账户和区块数量增长。
+* 转账携带一个输入见证和两个输出见证。同一区块内使用统一的初始状态验证证明，随后按顺序执行扣款和 nonce 检查。
+* 固定委员会按时间槽轮换提议者。VRF 证明绑定父状态和验证者公钥。共识在准备和提交阶段逐一验证 BLS 签名，尚未使用聚合签名证书。
 
 ## 帐本结构与激励机制
 
 * **创世账户**：初始化600000亿币，仅作系统分配，不可人为操作。
 * **初始账户**：两个账户，每个2500万币（可指定项目创始人）。
-* **注册奖励**：前10万账户每个奖励10万币，后续依次递减，防止刷号。
-* **年度增发**：每年自动向创世账户增发20000亿币，分批奖励给参与投票/记账者。
-* **出块/投票/归档奖励**：分别100币/1000币/100币，全部由创世账户统一支付。
-* **归档惩罚**：归档失败扣100币归还创世账户。
-* **质押/斩仓**：账户可质押参与记账/共识，违规斩仓直接扣罚返还创世账户。
-* **注册IP限制**：每IP一次注册，累计1000个独立IP注册后可解锁新注册，强力反刷号。
-* **闲置回收**：50年未动账户自动回收，余额返还创世账户，地址优先分配新用户。
+* 新账户需签名注册，初始余额为零。账户编号永久保留。已停用按 IP 发放注册奖励和自动回收闲置账户。
+* 发送者向资金池支付本块开始时的最低手续费。每个认证区块在资金池足额时向提议者支付 100 个单位。年度增发、投票及归档奖励、罚没仍属于实验函数。
 
+## 同步与容量
 
-
-## 账本数据结构与同步流程
-
-* **区块头Header**（≤256B）
-
-  ```
-  round: 8B
-  C_root: 48B    # 最新DVC承诺
-  tx_digest: 32B # 交易摘要
-  agg_sig: 96B   # BLS聚合签名
-  vrf_proof: 32B # VRF抽签证明
-  ```
-
-* **正文交易**外链IPFS/DHT，Header仅存CID。
-  只需跟踪区块头，即可验证全部余额，节省空间与带宽。
-
-* **同步流程**
-
-  1. 新节点下载最近K个Header（含最新C\_root）。
-  2. 抽样N笔旧交易，向归档节点取正文+见证复验，数秒完成轻量同步。
-  3. 全节点需持续拉取正文和校验签名，轻节点只需C\_root和本地见证。
-
-
-
-## 防垃圾与费用
-
-* 零手续费：因每笔交易需见证，数据包>200B，自然抑制Spam。
-* 如需更严控：可要求8ms哈希难度（PoW）、或每笔销毁部分币，保持激励中性。
-
-
-
-## 性能与资源需求
-
-| 维度   | 单笔/单节点开销              |
-| ---- | --------------------- |
-| 验证时间 | 2次pairing+5次哈希 ≈0.5ms |
-| 广播量  | Header 256B+正文200B    |
-| 节点存储 | 只保留1万轮Header≈2.5MB    |
-
-
+节点逐块请求缺失的认证历史，核实提议、投票和交易后提交。可选的 DHT 归档不能替代本地历史。交易池最多保留 1,024 笔并按签名去重。随仓库分发的测试参数支持 1,024 个账户位置。尚未验证公网吞吐量、确认延迟和长期存储开销。
 
 ## 项目结构与模块分布
 
@@ -416,17 +268,27 @@ cargo test test_end_to_end_transfer_and_archive -- --ignored
 * 多节点实验需要在每台机器的 `config.toml` 中设置相同、顺序一致的 `initial_balances` 和 `initial_stakes`，并通过 `boot_nodes` 指定对等节点地址。例如 `initial_stakes = [[1, 10], [2, 10]]` 表示账户 1、2 分别从初始余额中质押 10。请事先将两个账户地址替换为自己控制的压缩 BLS 公钥十六进制串。账户 0 保留给创世池。
 * 每个验证者分别执行 `target/debug/your_coin_bin --validator-public < /protected/validator.hex`。文件只允许节点用户读取，内容是一行 32 字节 BLS 私钥的十六进制编码。将输出的 BLS 公钥填入对应账户，按质押列表顺序设置 `validator_vrf_keys = ["账户1的VRF公钥", "账户2的VRF公钥"]`。每个 VRF 公钥均为 33 字节压缩点的十六进制编码。切勿使用测试脚本中的公开密钥对。
 * 分别配置可达的对端，例如 `boot_nodes = ["/ip4/192.0.2.10/tcp/31001"]`，将示例地址替换为真实对端。只对外开放所需的 P2P 端口。各节点保持时钟同步，使用独立工作目录、数据库和 P2P 身份。桌面导入对应密钥即可参与，锁定后停止参与。服务器使用 `target/debug/your_coin_bin --validator-stdin < /protected/validator.hex`。普通 `--headless` 只用于无质押的本地模式。
-* 协议 v2 使用固定委员会，每人一票。提议者按时间槽轮换，VRF 证明绑定父状态和时间槽。准备和提交均要求严格超过三分之二的独立签名，四节点至少三票。投票前持久化记录，超时不会解除已有锁。不要在多个实例复用签名密钥，也不要回滚投票数据库。
-* 节点会重拨并从下一高度逐块请求历史，验证父状态、提议、提交签名和交易后，再原子写入账本、回执和证书。分区中票数不足的一侧停止提交，重连后可向保有完整历史的节点追块。历史占用随区块数增长。旧版缺少证书，升级前请备份并使用新目录和一致的创世配置建立新测试网。不会自动覆盖相冲突的已确认历史。
+* 协议 v3 使用固定委员会，每人一票。提议者按时间槽轮换，VRF 证明绑定父状态和时间槽。准备和提交均要求严格超过三分之二的独立签名，四节点至少三票。投票前持久化记录，超时不会解除已有锁。不要在多个实例复用签名密钥，也不要回滚投票数据库。
+* 节点会重拨并从下一高度逐块请求历史，验证父状态、提议、提交签名和交易后，再原子写入账本、回执和证书。分区中票数不足的一侧停止提交，重连后可向保有完整历史的节点追块。历史占用随区块数增长。v1/v2 数据库、签名和证书与 v3 不兼容。升级前请保留原代码、参数和数据库备份，使用独立的新目录和一致的创世配置建立新测试网。没有自动迁移余额。不会自动覆盖相冲突的已确认历史。
 * 安全假设包括拜占庭验证者少于三分之一、投票记录可靠、网络最终恢复通信。当前仅经过本地多节点场景测试，尚无形式化证明、安全审计或公网长时间压测。
+
+### v3 账户与转账
+
+1. 启动前为各测试网设置不同的 `chain_name` 或 `genesis_time`，并指定私有的随机 `rpc_api_key`。保持创世余额、公钥顺序、质押、VRF、初始治理参数和 KZG 哈希一致。首次启动后这些配置与数据库绑定。修改本地端口或凭据不会改变链标识。
+2. 新公钥可在桌面钱包或节点网页点击注册。也可用 `your_coin::tx::Registration::new(ledger.genesis_id(), &key)` 本地签名，序列化为 JSON 后携带 `x-api-key` 提交至 `POST /register`。等待公钥出现在 `GET /wallet/state` 的 `accounts` 中，数组下标即账户编号。验证者模式下需等待接收注册的节点提议并达成共识。新账户没有初始资金或治理权。
+3. 转账签名包含链标识、收款公钥、金额、手续费和 nonce。交易池按签名去重，最多 1,024 笔。验证者传播转账与治理票。区块内的转账证明都以父状态为基准，按顺序扣款和递增 nonce。治理修改手续费从下一块开始生效。区块间若承诺变化，过期证明需要刷新并重新签名。先查询回执，避免重复付款。
+4. 附带的 1,024 位置参数含创世池，使用本地随机数一次性生成，未经过多方可信设置。钱包和节点仍保存完整余额向量。默认 `vrf_win_limit = 100`，时间槽轮换规则仍限制谁能提议。调低该值会限制每个验证者在 100 个时间槽中的出块数。
+5. 浏览器会校验节点发来的余额与承诺是否一致，无法独立鉴定服务端代码和链头真伪。仅连接自己控制的节点，并使用测试密钥。
+
+运行 `cargo test --locked --test ownership` 检查并发转账、手续费、跨链重放、注册扩容和重启后的账户归属。
 
 ### 治理
 
 本机 RPC 默认端口为 31002。以下请求都需要 `x-api-key` 请求头。
 
 * `GET /governance` 返回当前治理轮次 `epoch` 和已通过的命令。治理轮次独立于出块轮次。
-* 使用 `GovProposal::for_epoch(账户索引, epoch, 命令, &密钥对)` 在本地签名，再将序列化后的 JSON 提交至 `POST /governance`。请求体包含 `proposer`、`epoch`、`cmd`、`sig`，不包含私钥。成功响应表示已进入交易池。
-* 选民为初始账户中有效且唯一的 BLS 公钥。每个公钥对同一命令计一次，达到向上取整的三分之二后执行，轮次递增并清空上一轮待决票。旧版只签署命令的选票需要重新签名。可用 `set_block_time_secs 3` 测试。
+* 使用 `GovProposal::for_epoch(ledger.genesis_id(), 账户索引, epoch, 命令, &密钥对)` 在本地签名，再将序列化后的 JSON 提交至 `POST /governance`。请求体包含 `proposer`、`epoch`、`cmd`、`sig`，不包含私钥。成功响应表示已进入交易池。
+* 选民为初始账户中有效且唯一的 BLS 公钥。每个公钥对同一命令计一次，达到向上取整的三分之二后执行，轮次递增并清空上一轮待决票。旧版选票需要重新签名。可用 `set_block_time_secs 3` 测试。
 
 ### 钱包与浏览器
 
@@ -456,7 +318,7 @@ cargo run --bin your_coin_bin
 
 * 首次运行可导入已有BLS密钥或生成新密钥（只存内存，不写磁盘）。
 * 数据自动保存`data/`，每区块自动备份`data/backup/`。
-* 归档数据采用内置DHT，支持IPFS分片、自动恢复。
+* 可选的 DHT 归档需要可用对端。
 * KZG参数通过`kzg_params.bin`指定，若需扩展账户数可重新生成。
 * 网络参数可调节（见`config.toml`）。
 
@@ -486,9 +348,9 @@ cargo run --bin your_coin_bin
 
 | 风险                | 对策                          |
 | ----------------- | --------------------------- |
-| 见证失效              | 钱包自动后台刷新O(logN)哈希           |
+| 见证失效              | 刷新状态后重新签名           |
 | 数据可用性             | IPFS+Reed-Solomon分片，归档奖励    |
-| KZG trusted setup | MPC Ceremony或Halo-KZG（透明设置） |
+| KZG trusted setup | 后续需多方可信设置 |
 | VRF权重集中           | 低门槛质押+VRF抽签频率控制+流动阈值        |
 
 
@@ -529,7 +391,7 @@ cargo run --bin your_coin_bin
 
 ## 核心特性
 
-- 账本压缩为单一承诺根，常数存储
+- 余额向量使用固定大小的承诺根
 - 每笔交易自带见证，零本地状态验证
 - 无需挖矿，VRF抽签+BLS聚合共识
 - 全节点/轻节点随时加入
@@ -561,10 +423,10 @@ cargo run --bin your_coin_bin
 如需重新生成参数，可运行：
 
 ```bash
-cargo run --locked --bin gen_params -- 64 new_params.bin
+cargo run --locked --bin gen_params -- 1024 new_params.bin
 ```
 
-参数依次为多项式最大度数（默认 64，最小 2）和新文件路径（默认 `kzg_params.bin`）。命令不会覆盖已有文件。建议选用不小于账户数的 2 的幂。搭建新开发网络时，向所有节点分发同一文件，在 `config.toml` 中填写 `kzg_params_path` 和命令输出的 SHA-256 值 `kzg_params_hash`。更换参数会使原来的承诺失效。
+参数依次为多项式最大度数（默认 1024，最小 2）和新文件路径（默认 `kzg_params.bin`）。命令不会覆盖已有文件。建议选用不小于账户数的 2 的幂。搭建新开发网络时，向所有节点分发同一文件，在 `config.toml` 中填写 `kzg_params_path` 和命令输出的 SHA-256 值 `kzg_params_hash`。更换参数会使原来的承诺失效。
 
 ### P2P 网络扩展参数
 

@@ -14,8 +14,6 @@ use your_coin::simple_archive::SimpleArchive;
 use your_coin::storage::Storage;
 use your_coin::tx::Tx;
 use your_coin::vrf::VrfKeypair;
-use your_coin::witness::Witness;
-use your_coin::witness_cache::WitnessCache;
 use your_coin::RegistrationTracker;
 
 use std::collections::VecDeque;
@@ -64,6 +62,7 @@ async fn main() -> Result<()> {
         }
     };
     let config = Config::load("config.toml")?;
+    config.validate_genesis()?;
     if headless && validator.is_none() && !config.initial_stakes.is_empty()
         || config.initial_stakes.is_empty()
             && (!config.boot_nodes.is_empty() || validator.is_some())
@@ -310,117 +309,6 @@ async fn main() -> Result<()> {
     // 图形界面钱包（egui）
     run_wallet_gui(ledger, tx_pool, Arc::new(config), signer)?;
 
-    Ok(())
-}
-
-/// 钱包命令行演示（单节点版）
-#[allow(dead_code)]
-fn wallet_cli(
-    ledger: Arc<RwLock<Ledger>>,
-    tx_pool: Arc<Mutex<VecDeque<Tx>>>,
-    keypair: BlsKeypair,
-    config: Config,
-) -> Result<()> {
-    use std::io::{stdin, stdout, Write};
-    let mut cache = WitnessCache::default();
-
-    loop {
-        print!("\n输入命令[balance/transfer/exit]> ");
-        stdout().flush().unwrap();
-
-        let mut input = String::new();
-        stdin().read_line(&mut input).unwrap();
-        let args: Vec<_> = input.split_whitespace().collect();
-        if args.is_empty() {
-            continue;
-        }
-        match args[0] {
-            "balance" => {
-                let pk_bytes = keypair.public_bytes();
-                let my_idx = match find_index_by_pubkey(&config, &pk_bytes) {
-                    Some(idx) => idx,
-                    None => {
-                        warn!("[余额] 当前公钥不在初始账户列表中");
-                        continue;
-                    }
-                };
-                let bal = {
-                    match ledger.read() {
-                        Ok(l) => l.balances[my_idx],
-                        Err(_) => {
-                            error!("ledger lock poisoned");
-                            0
-                        }
-                    }
-                };
-                info!("[余额] 账户{} 余额: {}", my_idx, bal);
-            }
-            "transfer" if args.len() == 3 => {
-                let to: usize = args[1].parse().unwrap_or(0);
-                let amt: u64 = args[2].parse().unwrap_or(0);
-                let from_idx = match find_index_by_pubkey(&config, &keypair.public_bytes()) {
-                    Some(idx) => idx,
-                    None => {
-                        warn!("[转账失败] 当前公钥不在初始账户列表中");
-                        continue;
-                    }
-                };
-
-                // 重点：所有 ledger 操作都在大括号内做完
-                let (enough_balance, nonce, pi_in, out_from, out_to) = {
-                    let ledger = match ledger.read() {
-                        Ok(l) => l,
-                        Err(_) => {
-                            error!("ledger lock poisoned");
-                            continue;
-                        }
-                    };
-                    if ledger.balances[from_idx] < amt {
-                        (
-                            false,
-                            0,
-                            vec![],
-                            Witness {
-                                proof: vec![],
-                                account_idx: 0,
-                            },
-                            Witness {
-                                proof: vec![],
-                                account_idx: 0,
-                            },
-                        )
-                    } else {
-                        let nonce =
-                            ledger.nonces[from_idx].load(std::sync::atomic::Ordering::SeqCst);
-                        // from 账户在当前账本下的旧见证，若已过期自动刷新
-                        let pi_in = cache.get(&ledger, from_idx)?.to_bytes()?;
-
-                        // 克隆账本并应用本次转账，生成更新后账本的见证
-                        let mut tmp_ledger = ledger.clone();
-                        tmp_ledger.transfer(from_idx, to, amt)?;
-                        let out_from =
-                            Witness::from_proof(&tmp_ledger.gen_witness(from_idx)?, from_idx)?;
-                        let out_to = Witness::from_proof(&tmp_ledger.gen_witness(to)?, to)?;
-
-                        (true, nonce, pi_in, out_from, out_to)
-                    }
-                };
-                if !enough_balance {
-                    warn!("[转账失败] 余额不足！");
-                    continue;
-                }
-                let tx = Tx::new(from_idx, to, amt, nonce, pi_in, out_from, out_to, &keypair)?;
-                if let Ok(mut pool) = tx_pool.lock() {
-                    pool.push_back(tx);
-                } else {
-                    error!("tx_pool lock poisoned");
-                }
-                info!("[转账] 已加入交易池，待下轮区块打包。");
-            }
-            "exit" => break,
-            _ => info!("未知命令！用 balance、transfer <to_idx> <amt> 或 exit"),
-        }
-    }
     Ok(())
 }
 
