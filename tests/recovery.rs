@@ -149,6 +149,23 @@ async fn partition_requires_three_of_four_and_offline_validator_replays_history(
     }
     // Restart the serving node so the two missing blocks must come from disk.
     c.stop().await;
+    let snapshot = open(2).export_checkpoint(&cfg).unwrap();
+    use sha2::{Digest, Sha256};
+    let pin = hex::encode(Sha256::digest(&snapshot));
+    let restored = open(4);
+    assert!(restored.import_checkpoint(&cfg, &snapshot, "bad").is_err());
+    let mut other = cfg.clone();
+    other.chain_name.push('x');
+    assert!(restored.import_checkpoint(&other, &snapshot, &pin).is_err());
+    assert_eq!(
+        restored.import_checkpoint(&cfg, &snapshot, &pin).unwrap(),
+        2
+    );
+    assert!(restored.import_checkpoint(&cfg, &snapshot, &pin).is_err());
+    assert!(restored.certified_block(1).unwrap().is_none());
+    let loaded = Ledger::new_with_store(vec![], Some(&restored), &cfg).unwrap();
+    assert_eq!(loaded.chain.tip, a.ledger.read().unwrap().chain.tip);
+    assert_eq!(loaded.commitment, a.ledger.read().unwrap().commitment);
     let c = Peer::start(2, &cfg, &keys, open(2), &[]).await;
     // No explicit dial here. The reconnect timer must discover the boot peer.
     let mut recovering = cfg.clone();

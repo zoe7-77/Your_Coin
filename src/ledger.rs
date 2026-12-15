@@ -77,12 +77,17 @@ pub struct Governance {
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChainState {
+    pub registry: crate::validators::Registry,
     pub tip: [u8; 32],
     pub slot: u64,
     pub wins: std::collections::BTreeMap<usize, usize>,
 }
 
+pub const SHARD_WIDTH: usize = 1024;
+pub const MAX_ACCOUNTS: usize = SHARD_WIDTH * SHARD_WIDTH;
+
 pub struct Ledger {
+    shards: Vec<Commitment<Bls12_381>>,
     pub(crate) owners: Vec<String>,
     pub(crate) genesis_id: [u8; 32],
     pub chain: ChainState,
@@ -123,6 +128,7 @@ pub struct Ledger {
 impl Clone for Ledger {
     fn clone(&self) -> Self {
         Self {
+            shards: self.shards.clone(),
             chain: self.chain.clone(),
             owners: self.owners.clone(),
             genesis_id: self.genesis_id,
@@ -156,6 +162,7 @@ pub struct UpdateProof {
     pub idx: usize,
     pub new_balance: u64,
     pub witness: Proof<Bls12_381>,
+    pub branch: Option<(Commitment<Bls12_381>, Proof<Bls12_381>)>,
 }
 
 fn kzg_open(
@@ -329,7 +336,7 @@ impl Ledger {
     }
 
     fn update_commitment_for_idx(&mut self, idx: usize, old_balance: u64) -> Result<()> {
-        if self.balances.len() > self.domain_size {
+        if self.needs_rebuild() {
             self.refresh_params_and_commit()?;
             return Ok(());
         }
@@ -338,6 +345,15 @@ impl Ledger {
         if delta.is_zero() {
             return Ok(());
         }
+        let (idx, delta) = if self.shards.is_empty() {
+            (idx, delta)
+        } else {
+            let shard = idx / SHARD_WIDTH;
+            let (_, basis) = self.lagrange_basis(idx % SHARD_WIDTH)?;
+            let before = shard_value(shard, &self.shards[shard])?;
+            self.shards[shard] += (delta, &basis);
+            (shard, shard_value(shard, &self.shards[shard])? - before)
+        };
         let (lag_poly, lag_commit) = self.lagrange_basis(idx)?;
         self.poly += (delta, &lag_poly);
         self.commitment += (delta, &lag_commit);
@@ -351,12 +367,22 @@ impl Ledger {
         Ok(())
     }
 
+    pub fn capacity(&self) -> usize {
+        if self.params.domain_size >= SHARD_WIDTH {
+            MAX_ACCOUNTS
+        } else {
+            self.params.domain_size
+        }
+    }
+    fn needs_rebuild(&self) -> bool {
+        self.balances.len() > self.domain_size * self.shards.len().max(1)
+    }
     fn ensure_capacity(&self, idx: usize) -> Result<()> {
         let domain = idx
             .checked_add(1)
             .and_then(usize::checked_next_power_of_two)
             .ok_or(YourCoinError::InvalidAccount)?;
-        if domain.max(2) > self.params.domain_size {
+        if domain.max(2) > self.capacity() {
             return Err(YourCoinError::ConfigError("kzg params too small".into()));
         }
         Ok(())
@@ -470,6 +496,13 @@ impl Ledger {
             for &(idx, amount) in &cfg.initial_stakes {
                 ledger.stake(idx, amount)?;
             }
+            for (&(i, _), vrf) in cfg.initial_stakes.iter().zip(&cfg.validator_vrf_keys) {
+                ledger.chain.registry.committee.push(i);
+                ledger.chain.registry.keys.insert(
+                    i,
+                    hex::decode(vrf).map_err(|_| YourCoinError::InvalidAccount)?,
+                );
+            }
         }
         if let Some(store) = store {
             if let Some((stakes, round)) = store.load_stakes()? {
@@ -500,7 +533,10 @@ impl Ledger {
         cfg: &crate::Config,
     ) -> Result<Self> {
         // 初始化参数
-        let n = balances.len().next_power_of_two().max(2); // KZG需要至少2个点
+        if balances.len() > MAX_ACCOUNTS {
+            return Err(YourCoinError::InvalidAccount);
+        }
+        let n = balances.len().next_power_of_two().clamp(2, SHARD_WIDTH); // KZG需要至少2个点
         #[cfg(target_arch = "wasm32")]
         let params = {
             static PARAMS: std::sync::OnceLock<std::sync::Arc<LedgerParams>> =
@@ -530,21 +566,7 @@ impl Ledger {
             return Err(YourCoinError::ConfigError("kzg params too small".into()));
         }
 
-        // 生成多项式
-        let mut padded = balances.clone();
-        padded.resize(n, 0);
-        let poly = balances_to_poly(&padded);
-        let ck = {
-            use std::borrow::Cow;
-            Powers {
-                powers_of_g: Cow::Borrowed(&params.kzg_ck.powers_of_g[..=n]),
-                powers_of_gamma_g: Cow::Borrowed(&params.kzg_ck.powers_of_gamma_g[..=n]),
-            }
-        };
-        use rand::rngs::OsRng;
-        let (commitment, _rand) =
-            KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &poly, None, Some(&mut OsRng))
-                .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        let (shards, poly, commitment) = build_tree(&balances, n, &params)?;
 
         let len = balances.len();
         let stakes = vec![0u64; len];
@@ -560,6 +582,7 @@ impl Ledger {
         let last_active = vec![0u64; len];
         let recycled = Vec::new();
         Ok(Self {
+            shards,
             chain: ChainState::default(),
             genesis_id: cfg.genesis_id(),
             owners: cfg
@@ -590,9 +613,21 @@ impl Ledger {
     pub fn gen_witness(&self, idx: usize) -> Result<Proof<Bls12_381>> {
         type F = <Bls12_381 as Pairing>::ScalarField;
         let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
-        let point = domain.element(idx);
+        self.ensure_idx(idx)?;
+        let point = domain.element(idx % self.domain_size);
         let ck = self.ck_for_current_domain();
-        let proof = kzg_open(&ck, &self.poly, point, &Randomness::empty())?;
+        let leaf;
+        let poly = if self.shards.is_empty() {
+            &self.poly
+        } else {
+            let start = idx / SHARD_WIDTH * SHARD_WIDTH;
+            let mut page =
+                self.balances[start..self.balances.len().min(start + SHARD_WIDTH)].to_vec();
+            page.resize(SHARD_WIDTH, 0);
+            leaf = balances_to_poly(&page);
+            &leaf
+        };
+        let proof = kzg_open(&ck, poly, point, &Randomness::empty())?;
         Ok(proof)
     }
 
@@ -606,10 +641,18 @@ impl Ledger {
     ) -> Result<bool> {
         type F = <Bls12_381 as Pairing>::ScalarField;
         let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
-        let point = domain.element(idx);
+        if idx >= self.balances.len() {
+            return Ok(false);
+        }
+        let point = domain.element(idx % self.domain_size);
+        let root = if self.shards.is_empty() {
+            &self.commitment
+        } else {
+            &self.shards[idx / SHARD_WIDTH]
+        };
         let res = KZG10::<Bls12_381, DensePolynomial<_>>::check(
             &self.params.kzg_vk,
-            &self.commitment,
+            root,
             point,
             balance_to_field(balance),
             proof,
@@ -669,7 +712,7 @@ impl Ledger {
         self.touch(Self::GENESIS_INDEX);
         self.touch(to_idx);
 
-        if self.balances.len() > self.domain_size {
+        if self.needs_rebuild() {
             self.refresh_params_and_commit()?;
         } else {
             self.update_commitment_for_idx(Self::GENESIS_INDEX, old_genesis)?;
@@ -827,8 +870,29 @@ impl Ledger {
     #[allow(dead_code)]
     pub fn update_with_proof(&mut self, idx: usize, new_balance: u64) -> Result<UpdateProof> {
         self.update_balance(idx, new_balance)?;
+        self.account_proof(idx)
+    }
+
+    pub fn account_proof(&self, idx: usize) -> Result<UpdateProof> {
         let witness = self.gen_witness(idx)?;
+        let new_balance = self.balances[idx];
+        let branch = if self.shards.is_empty() {
+            None
+        } else {
+            let domain = GeneralEvaluationDomain::<ark_bls12_381::Fr>::new(SHARD_WIDTH).unwrap();
+            let shard = idx / SHARD_WIDTH;
+            Some((
+                self.shards[shard],
+                kzg_open(
+                    &self.ck_for_current_domain(),
+                    &self.poly,
+                    domain.element(shard),
+                    &Randomness::empty(),
+                )?,
+            ))
+        };
         Ok(UpdateProof {
+            branch,
             idx,
             new_balance,
             witness,
@@ -844,7 +908,34 @@ impl Ledger {
     ) -> bool {
         type F = <Bls12_381 as Pairing>::ScalarField;
         let domain = GeneralEvaluationDomain::<F>::new(params.domain_size).expect("invalid domain");
-        let point = domain.element(proof.idx);
+        let new_commit = if let Some((leaf, path)) = &proof.branch {
+            if params.domain_size != SHARD_WIDTH || proof.idx >= MAX_ACCOUNTS {
+                return false;
+            }
+            let i = proof.idx / SHARD_WIDTH;
+            let Ok(value) = shard_value(i, leaf) else {
+                return false;
+            };
+            if !matches!(
+                KZG10::<Bls12_381, DensePolynomial<F>>::check(
+                    &params.kzg_vk,
+                    new_commit,
+                    domain.element(i),
+                    value,
+                    path
+                ),
+                Ok(true)
+            ) {
+                return false;
+            }
+            leaf
+        } else {
+            if proof.idx >= params.domain_size {
+                return false;
+            }
+            new_commit
+        };
+        let point = domain.element(proof.idx % params.domain_size);
         matches!(
             KZG10::<Bls12_381, DensePolynomial<_>>::check(
                 &params.kzg_vk,
@@ -860,11 +951,7 @@ impl Ledger {
     /// 刷新某账户的见证（重新生成）
     #[allow(dead_code)]
     pub fn refresh_witness(&self, idx: usize) -> Result<Proof<Bls12_381>> {
-        type F = <Bls12_381 as Pairing>::ScalarField;
-        let domain = GeneralEvaluationDomain::<F>::new(self.domain_size).expect("invalid domain");
-        let point = domain.element(idx);
-        let ck = self.ck_for_current_domain();
-        kzg_open(&ck, &self.poly, point, &Randomness::empty())
+        self.gen_witness(idx)
     }
 
     /// 多账户批量更新（如转账），idxs = [a, b]，news = [new_a, new_b]
@@ -894,7 +981,7 @@ impl Ledger {
             self.nonces.resize_with(max_idx + 1, || AtomicU64::new(0));
             self.last_active.resize(max_idx + 1, self.current_round);
         }
-        let rebuild = self.balances.len() > self.domain_size;
+        let rebuild = self.needs_rebuild();
         for (i, value) in updates {
             let old = std::mem::replace(&mut self.balances[i], value);
             self.touch(i);
@@ -938,7 +1025,7 @@ impl Ledger {
         self.balances[to] = new_to;
         self.touch(from);
         self.touch(to);
-        if self.balances.len() > self.domain_size {
+        if self.needs_rebuild() {
             // Rebuilding already includes both updated balances.
             self.refresh_params_and_commit()?;
         } else {
@@ -949,26 +1036,70 @@ impl Ledger {
     }
 
     fn refresh_params_and_commit(&mut self) -> Result<()> {
-        if self.balances.len() > self.domain_size {
-            let new_domain = self.balances.len().next_power_of_two().max(2);
-            if new_domain > self.params.domain_size {
-                return Err(YourCoinError::ConfigError("kzg params too small".into()));
-            }
-            self.domain_size = new_domain;
-        }
-
-        let mut padded = self.balances.clone();
-        padded.resize(self.domain_size, 0);
-        self.poly = balances_to_poly(&padded);
-        let ck = self.ck_for_current_domain();
-        use rand::rngs::OsRng;
-        let (commitment, _rand) =
-            KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &self.poly, None, Some(&mut OsRng))
-                .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
-        self.commitment = commitment;
+        self.domain_size = self
+            .balances
+            .len()
+            .next_power_of_two()
+            .clamp(2, SHARD_WIDTH);
+        (self.shards, self.poly, self.commitment) =
+            build_tree(&self.balances, self.domain_size, &self.params)?;
         self.lagrange_cache.clear();
         Ok(())
     }
+}
+
+type Scalar = ark_bls12_381::Fr;
+type BalanceTree = (
+    Vec<Commitment<Bls12_381>>,
+    DensePolynomial<Scalar>,
+    Commitment<Bls12_381>,
+);
+
+fn shard_value(index: usize, c: &Commitment<Bls12_381>) -> Result<Scalar> {
+    use ark_serialize::CanonicalSerialize;
+    use sha2::{Digest, Sha256};
+    let mut bytes = Vec::new();
+    c.serialize_compressed(&mut bytes)
+        .map_err(|_| YourCoinError::InvalidCommitment)?;
+    let hash = Sha256::new()
+        .chain_update(b"YourCoin/shard/v5")
+        .chain_update((index as u64).to_le_bytes())
+        .chain_update(bytes)
+        .finalize();
+    Ok(Scalar::from_le_bytes_mod_order(&hash))
+}
+
+// The second layer commits to ordered, domain-separated hashes of leaf
+// commitments. Zero-filled pages share the identity and need no MSM.
+fn build_tree(values: &[u64], n: usize, params: &LedgerParams) -> Result<BalanceTree> {
+    let commit = |p: &DensePolynomial<Scalar>| {
+        KZG10::<Bls12_381, DensePolynomial<Scalar>>::commit(&params.kzg_ck, p, None, None)
+            .map(|x| x.0)
+            .map_err(|_| YourCoinError::InvalidCommitment)
+    };
+    let mut leaves = Vec::new();
+    let poly = if values.len() <= SHARD_WIDTH {
+        let mut page = values.to_vec();
+        page.resize(n, 0);
+        balances_to_poly(&page)
+    } else {
+        let mut evals = vec![Scalar::zero(); n];
+        for (i, chunk) in values.chunks(n).enumerate() {
+            let leaf = if chunk.iter().all(|x| *x == 0) {
+                Commitment(Default::default())
+            } else {
+                let mut page = chunk.to_vec();
+                page.resize(n, 0);
+                commit(&balances_to_poly(&page))?
+            };
+            evals[i] = shard_value(i, &leaf)?;
+            leaves.push(leaf);
+        }
+        Evaluations::from_vec_and_domain(evals, GeneralEvaluationDomain::new(n).unwrap())
+            .interpolate()
+    };
+    let root = commit(&poly)?;
+    Ok((leaves, poly, root))
 }
 
 /// 把余额数组转为多项式（KZG要求用底层字段元素）

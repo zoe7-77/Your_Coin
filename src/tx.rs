@@ -67,7 +67,7 @@ impl TransferTx {
     ) -> Result<Vec<u8>> {
         let recipient = ledger.account_pubkey_bytes(to).unwrap_or_default();
         let tuple = (
-            b"transfer/v4",
+            b"transfer/v5",
             ledger.genesis_id,
             from,
             to,
@@ -208,7 +208,7 @@ impl GovProposal {
 
     fn message(chain: [u8; 32], proposer: usize, epoch: u64, cmd: &str) -> Vec<u8> {
         [
-            b"governance/v4".as_slice(),
+            b"governance/v5".as_slice(),
             &chain,
             (proposer as u64).to_le_bytes().as_slice(),
             &epoch.to_le_bytes(),
@@ -262,7 +262,7 @@ pub struct Registration {
     pub sig: Vec<u8>,
 }
 impl Registration {
-    const DOMAIN: &'static [u8] = b"YourCoin/register/v4";
+    const DOMAIN: &'static [u8] = b"YourCoin/register/v5";
     pub fn new(chain: [u8; 32], key: &BlsKeypair) -> Self {
         let public_key = key.public_bytes().to_vec();
         let msg = [chain.as_slice(), &public_key].concat();
@@ -276,7 +276,7 @@ impl Registration {
             .map_err(|_| YourCoinError::InvalidAccount)?;
         if self.public_key != pk.to_bytes()
             || ledger.owners.len() != ledger.balances.len()
-            || ledger.owners.len() >= ledger.params.domain_size
+            || ledger.owners.len() >= ledger.capacity()
             || ledger.owners.contains(&hex::encode(&self.public_key))
         {
             return Err(YourCoinError::InvalidAccount);
@@ -295,6 +295,8 @@ pub enum Tx {
     Transfer(TransferTx),
     Gov(GovProposal),
     Register(Registration),
+    Validator(crate::validators::Action),
+    Evidence(crate::validators::Evidence),
 }
 
 impl Tx {
@@ -315,6 +317,8 @@ impl Tx {
         match self {
             Self::Transfer(t) => &t.sig,
             Self::Gov(g) => &g.sig,
+            Self::Validator(a) => &a.sig,
+            Self::Evidence(e) => &e.signatures[0],
             Self::Register(r) => &r.sig,
         }
     }
@@ -346,6 +350,8 @@ impl Tx {
     #[allow(dead_code)]
     pub fn verify(&self, ledger: &Ledger) -> Result<()> {
         match self {
+            Tx::Validator(a) => a.verify(ledger),
+            Tx::Evidence(e) => e.verify(ledger),
             Tx::Register(r) => r.verify(ledger),
             Tx::Transfer(tx) => tx.verify(ledger),
             Tx::Gov(g) => {
@@ -377,6 +383,9 @@ impl Tx {
                     .is_some_and(|seen| seen.contains(voter.as_slice()))
                 {
                     return Err(YourCoinError::InvalidTx("duplicate vote".into()));
+                }
+                if crate::validators::admission(&g.cmd, ledger)?.is_some() {
+                    return Ok(());
                 }
                 ledger.config.clone().apply_command(&g.cmd)
             }

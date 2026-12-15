@@ -36,6 +36,16 @@ pub fn apply_batch(ledger: &mut Ledger, txs: &[Tx]) -> Vec<Tx> {
             continue;
         }
         match tx {
+            Tx::Validator(a) => {
+                if a.apply(ledger).is_err() {
+                    continue;
+                }
+            }
+            Tx::Evidence(e) => {
+                if e.apply(ledger).is_err() {
+                    continue;
+                }
+            }
             Tx::Register(r) => {
                 if ledger.register_owner(&r.public_key).is_err() {
                     continue;
@@ -70,15 +80,20 @@ pub fn apply_batch(ledger: &mut Ledger, txs: &[Tx]) -> Vec<Tx> {
                     continue;
                 }
                 if voters.len() >= (2 * electorate.len()).div_ceil(3) {
-                    if ledger.config.apply_command(&g.cmd).is_err() {
-                        continue;
+                    if let Ok(Some(i)) = crate::validators::admission(&g.cmd, ledger) {
+                        ledger.chain.registry.admitted.insert(i);
+                    } else {
+                        if ledger.config.apply_command(&g.cmd).is_err() {
+                            continue;
+                        }
+
+                        let name = g.cmd.split_whitespace().next().unwrap();
+                        ledger
+                            .governance
+                            .commands
+                            .insert(name.into(), g.cmd.clone());
                     }
                     ledger.governance.epoch += 1;
-                    let name = g.cmd.split_whitespace().next().unwrap();
-                    ledger
-                        .governance
-                        .commands
-                        .insert(name.into(), g.cmd.clone());
                     ledger.governance.pending.clear();
                 }
             }
@@ -316,3 +331,4 @@ pub async fn run_committee(
     )
     .await
 }
+pub(crate) use finality::check_tip;

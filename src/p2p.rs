@@ -39,7 +39,7 @@ pub enum P2PMessage {
 pub struct ChainProtocol;
 impl AsRef<str> for ChainProtocol {
     fn as_ref(&self) -> &str {
-        "/yourcoin/chain/4.0"
+        "/yourcoin/chain/5.0"
     }
 }
 
@@ -286,7 +286,7 @@ impl P2PNode {
             gossipsub_config,
         )
         .map_err(|e| io::Error::other(format!("gossipsub init: {e:?}")))?;
-        let topic = Topic::new("yourcoin-msg-v4");
+        let topic = Topic::new("yourcoin-msg-v5");
         gossipsub
             .subscribe(&topic)
             .map_err(|e| io::Error::other(format!("gossipsub subscribe: {e:?}")))?;

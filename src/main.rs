@@ -53,11 +53,27 @@ async fn main() -> Result<()> {
             validator = Some(key);
             true
         }
+        Some(arg) if arg == "--validator-wallet" => {
+            use std::io::IsTerminal;
+            let path = args
+                .next()
+                .ok_or(your_coin::error::YourCoinError::InvalidAccount)?;
+            if args.next().is_some() || std::io::stdin().is_terminal() {
+                return Err(your_coin::error::YourCoinError::InvalidAccount);
+            }
+            let mut password = zeroize::Zeroizing::new(String::new());
+            std::io::stdin().read_line(&mut password)?;
+            validator = Some(BlsKeypair::load_from_encrypted_file(
+                path,
+                password.trim_end_matches(['\r', '\n']),
+            )?);
+            true
+        }
         None => false,
         Some(arg) if arg == "--headless" && args.next().is_none() => true,
         _ => {
             return Err(your_coin::error::YourCoinError::ConfigError(
-                "Usage: your_coin_bin [--headless | --validator-stdin | --validator-public]".into(),
+                "Usage: your_coin_bin [--headless | --validator-stdin | --validator-wallet KEY | --validator-public]".into(),
             ))
         }
     };
@@ -245,8 +261,13 @@ async fn main() -> Result<()> {
                 };
                 let save = persist.clone();
                 let session = async {
-                    let idx = find_index_by_pubkey(&cfg, &key.public_bytes())
-                        .ok_or(your_coin::error::YourCoinError::InvalidAccount)?;
+                    let idx = network
+                        .read()
+                        .map_err(|_| your_coin::error::YourCoinError::InvalidAccount)?
+                        .owners()
+                        .iter()
+                        .position(|p| p.eq_ignore_ascii_case(&hex::encode(key.public_bytes())))
+                        .unwrap_or(usize::MAX);
                     let addr = format!("/ip4/0.0.0.0/tcp/{}", cfg.p2p_port)
                         .parse()
                         .expect("valid port");
@@ -313,16 +334,4 @@ async fn main() -> Result<()> {
     run_wallet_gui(ledger, tx_pool, Arc::new(config), signer)?;
 
     Ok(())
-}
-
-// 辅助：通过公钥查找在 initial_balances 里的 index
-#[allow(dead_code)]
-fn find_index_by_pubkey(config: &Config, pk_bytes: &[u8]) -> Option<usize> {
-    config
-        .initial_balances
-        .iter()
-        .position(|(addr, _)| match hex::decode(addr) {
-            Ok(bytes) => bytes == pk_bytes,
-            Err(_) => false,
-        })
 }

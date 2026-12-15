@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let usage="yourcoin-wallet new KEY | public KEY | register KEY CONFIG | sign KEY CONFIG SNAPSHOT RECIPIENT_PUBLIC_HEX AMOUNT FEE";
+    let usage="yourcoin-wallet vote KEY CONFIG ACCOUNT EPOCH COMMAND | bond KEY CONFIG ACCOUNT NONCE AMOUNT | exit/withdraw KEY CONFIG ACCOUNT NONCE | new KEY | public KEY | vrf-public KEY | register KEY CONFIG | sign KEY CONFIG SNAPSHOT RECIPIENT_PUBLIC_HEX AMOUNT FEE";
     let [command, path, rest @ ..] = args.as_slice() else {
         bail!(usage)
     };
@@ -39,6 +39,52 @@ fn main() -> Result<()> {
     }
     let key = BlsKeypair::load_from_encrypted_file(path, password)?;
     match (command.as_str(), rest) {
+        ("vote", [config, i, epoch, cmd]) => {
+            let cfg = Config::load(config)?;
+            cfg.validate_genesis()?;
+            println!(
+                "{}",
+                serde_json::to_string(&your_coin::tx::GovProposal::for_epoch(
+                    cfg.genesis_id(),
+                    i.parse()?,
+                    epoch.parse()?,
+                    cmd.clone(),
+                    &key
+                ))?
+            );
+        }
+        ("bond" | "exit" | "withdraw", [config, i, nonce, extra @ ..]) => {
+            use your_coin::{
+                validators::{Action, Operation},
+                vrf::VrfKeypair,
+            };
+            let cfg = Config::load(config)?;
+            cfg.validate_genesis()?;
+            let i = i.parse::<usize>()?;
+            let op = match (command.as_str(), extra) {
+                ("bond", [amount]) => {
+                    let vrf = VrfKeypair::for_validator(&key)?;
+                    let proof =
+                        your_coin::prove_with_context(&vrf, i as u64, &cfg.genesis_id())?.proof;
+                    Operation::Bond {
+                        amount: amount.parse()?,
+                        key: vrf.pk.clone(),
+                        proof,
+                    }
+                }
+                ("exit", []) => Operation::Exit,
+                ("withdraw", []) => Operation::Withdraw,
+                _ => bail!(usage),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&Action::new(cfg.genesis_id(), i, nonce.parse()?, op, &key))?
+            );
+        }
+        ("vrf-public", []) => println!(
+            "{}",
+            hex::encode(&your_coin::vrf::VrfKeypair::for_validator(&key)?.pk)
+        ),
         ("public", []) => println!("{}", hex::encode(key.public_bytes())),
         ("register", [config]) => {
             let cfg = Config::load(config)?;
@@ -52,9 +98,9 @@ fn main() -> Result<()> {
             let cfg = Config::load(config)?;
             let mut data = Vec::new();
             fs::File::open(file)?
-                .take(4_194_305)
+                .take(268_435_457)
                 .read_to_end(&mut data)?;
-            ensure!(data.len() <= 4_194_304, "snapshot too large");
+            ensure!(data.len() <= 268_435_456, "snapshot too large");
             let snapshot: Snapshot = serde_json::from_slice(&data)?;
             let tx = snapshot.sign_offline(&key, recipient, amount.parse()?, fee.parse()?, &cfg)?;
             println!("{}", serde_json::to_string(&tx)?);

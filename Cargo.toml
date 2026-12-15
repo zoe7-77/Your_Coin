@@ -76,3 +76,11 @@ quickcheck = "1"
 loom = "0.5"
 criterion = "0.5"
 
+
+[[bin]]
+name = "checkpoint"
+path = "src/bin/checkpoint.rs"
+
+[[bin]]
+name = "ceremony"
+path = "src/bin/ceremony.rs"

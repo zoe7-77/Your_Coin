@@ -57,3 +57,4 @@ pub use vrf::{prove_with_context, verify_with_context, VrfReplayDetector};
 pub use wasm_wallet::*;
 pub use witness::Witness;
 pub use witness_cache::WitnessCache;
+pub mod validators;

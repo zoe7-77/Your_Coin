@@ -110,7 +110,10 @@ async fn handle_request(
                 };
             Ok(Response::new(Body::from(body)))
         }
-        (&Method::GET, "/commitment" | "/governance" | "/wallet/state") => {
+        (
+            &Method::GET,
+            "/status" | "/validators" | "/commitment" | "/governance" | "/wallet/state",
+        ) => {
             use ark_serialize::CanonicalSerialize;
             use subtle::ConstantTimeEq;
             let authorized = req
@@ -136,6 +139,19 @@ async fn handle_request(
                             .unwrap());
                     }
                 };
+                if req.uri().path() == "/status" {
+                    let state = serde_json::json!({"chain":hex::encode(led.genesis_id()),"height":led.current_round,"tip":hex::encode(led.chain.tip)});
+                    return Ok(Response::builder()
+                        .header("cache-control", "no-store")
+                        .header("content-type", "application/json")
+                        .body(Body::from(state.to_string()))
+                        .unwrap());
+                }
+                if req.uri().path() == "/validators" {
+                    let state = serde_json::json!({"height":led.current_round,"registry":led.chain.registry,"stakes":led.stakes});
+
+                    return Ok(Response::new(Body::from(state.to_string())));
+                }
                 if req.uri().path() == "/governance" {
                     let state = serde_json::json!({"epoch":led.governance.epoch,"commands":led.governance.commands});
                     return Ok(Response::new(Body::from(state.to_string())));
@@ -169,7 +185,7 @@ async fn handle_request(
             }
             Ok(Response::new(Body::from(hex::encode(buf))))
         }
-        (&Method::POST, "/transfer" | "/governance" | "/register") => {
+        (&Method::POST, "/validator" | "/evidence" | "/transfer" | "/governance" | "/register") => {
             use subtle::ConstantTimeEq;
             let authorized = req
                 .headers()
@@ -184,6 +200,8 @@ async fn handle_request(
                     .unwrap());
             }
             let register = req.uri().path() == "/register";
+            let validator = req.uri().path() == "/validator";
+            let evidence = req.uri().path() == "/evidence";
             let governance = req.uri().path() == "/governance";
             let mut body = req.into_body();
             let mut whole = Vec::new();
@@ -199,6 +217,10 @@ async fn handle_request(
             }
             let parsed = if register {
                 serde_json::from_slice(&whole).map(Tx::Register)
+            } else if validator {
+                serde_json::from_slice(&whole).map(Tx::Validator)
+            } else if evidence {
+                serde_json::from_slice(&whole).map(Tx::Evidence)
             } else if governance {
                 serde_json::from_slice::<GovProposal>(&whole).map(Tx::Gov)
             } else {

@@ -86,9 +86,9 @@ impl Storage {
     }
 
     pub(crate) fn restore_owners(&self, ledger: &mut crate::Ledger) -> Result<()> {
-        let bytes = self.read_record(b"owners-v4")?.ok_or_else(|| {
+        let bytes = self.read_record(b"owners-v5")?.ok_or_else(|| {
             YourCoinError::StorageError(
-                "legacy snapshot lacks owner binding; use a fresh v4 data directory".into(),
+                "legacy snapshot lacks owner binding; use a fresh v5 data directory".into(),
             )
         })?;
         let (id, owners): ([u8; 32], Vec<String>) =
@@ -133,7 +133,7 @@ impl Storage {
         if ledger.balances.len() != nonces.len() || ledger.owners.len() != nonces.len() {
             return Err(YourCoinError::StorageError("account count mismatch".into()));
         }
-        if let Some(previous) = self.read_record(b"owners-v4")? {
+        if let Some(previous) = self.read_record(b"owners-v5")? {
             let (id, owners): ([u8; 32], Vec<String>) = bincode::deserialize(&previous)
                 .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
             if ledger.genesis_id != id || !ledger.owners.starts_with(&owners) {
@@ -144,7 +144,7 @@ impl Storage {
         }
         let mut batch = sled::Batch::default();
         batch.insert(
-            b"owners-v4",
+            b"owners-v5",
             bincode::serialize(&(ledger.genesis_id, &ledger.owners))
                 .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
         );
@@ -435,4 +435,117 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+const RECORDS: [&str; 6] = [
+    "balances",
+    "nonces",
+    "stakes",
+    "owners-v5",
+    "chain-meta",
+    "governance",
+];
+pub const MAX_CHECKPOINT: u64 = 256 * 1024 * 1024;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkpoint {
+    genesis: [u8; 32],
+    height: u64,
+    root: Vec<u8>,
+    records: [Vec<u8>; 6],
+    cert: Vec<u8>,
+}
+fn checkpoint_error(e: impl std::fmt::Display) -> YourCoinError {
+    YourCoinError::StorageError(e.to_string())
+}
+fn root(l: &crate::Ledger) -> Result<Vec<u8>> {
+    use ark_serialize::CanonicalSerialize;
+    let mut v = vec![];
+    l.commitment
+        .serialize_compressed(&mut v)
+        .map_err(checkpoint_error)?;
+    Ok(v)
+}
+impl Storage {
+    /// Offline only. Do not export local vote locks, credentials or receipt history.
+    pub fn export_checkpoint(&self, cfg: &crate::Config) -> Result<Vec<u8>> {
+        let l = crate::Ledger::new_with_store(vec![], Some(self), cfg)?;
+        let height = l.current_round;
+        let cert = self
+            .certified_block(height)?
+            .ok_or_else(|| checkpoint_error("missing certified tip"))?;
+        crate::consensus::check_tip(&l, &cert)?;
+        let mut records: [Vec<u8>; 6] = Default::default();
+        for (k, v) in RECORDS.iter().zip(&mut records) {
+            *v = self
+                .read_record(k.as_bytes())?
+                .ok_or_else(|| checkpoint_error("incomplete ledger"))?;
+        }
+        let data = bincode::serialize(&Checkpoint {
+            genesis: l.genesis_id(),
+            height,
+            root: root(&l)?,
+            records,
+            cert,
+        })
+        .map_err(checkpoint_error)?;
+        if data.len() as u64 > MAX_CHECKPOINT {
+            return Err(checkpoint_error("checkpoint too large"));
+        }
+        Ok(data)
+    }
+    pub fn import_checkpoint(&self, cfg: &crate::Config, data: &[u8], pin: &str) -> Result<u64> {
+        use bincode::Options;
+        use sha2::{Digest, Sha256};
+        if !self.db.is_empty()
+            || data.len() as u64 > MAX_CHECKPOINT
+            || hex::encode(Sha256::digest(data)) != pin
+        {
+            return Err(checkpoint_error(
+                "nonempty destination or bad checkpoint pin/size",
+            ));
+        }
+        let c: Checkpoint = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(MAX_CHECKPOINT)
+            .reject_trailing_bytes()
+            .deserialize(data)
+            .map_err(checkpoint_error)?;
+        if c.height == 0 || c.genesis != cfg.genesis_id() {
+            return Err(checkpoint_error("wrong chain or height"));
+        }
+        let mut batch = sled::Batch::default();
+        for (k, v) in RECORDS.iter().zip(c.records) {
+            batch.insert(k.as_bytes(), v)
+        }
+        batch.insert(format!("cert/{}", c.height).as_bytes(), c.cert.as_slice());
+        let staging = Self {
+            db: sled::Config::new()
+                .temporary(true)
+                .open()
+                .map_err(checkpoint_error)?,
+            path: Default::default(),
+        };
+        staging
+            .db
+            .apply_batch(batch.clone())
+            .map_err(checkpoint_error)?;
+        let l = crate::Ledger::new_with_store(vec![], Some(&staging), cfg)?;
+        crate::consensus::check_tip(&l, &c.cert)?;
+        let r = &l.chain.registry;
+        if l.current_round != c.height
+            || root(&l)? != c.root
+            || r.committee.is_empty()
+            || r.committee.iter().any(|i| !r.keys.contains_key(i))
+            || r.keys
+                .iter()
+                .any(|(&i, k)| i == 0 || i >= l.stakes.len() || k.len() != 33)
+        {
+            return Err(checkpoint_error("invalid checkpoint state"));
+        }
+        self.db
+            .apply_batch(batch)
+            .and_then(|_| self.db.flush())
+            .map_err(checkpoint_error)?;
+        Ok(c.height)
+    }
 }
