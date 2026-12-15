@@ -24,6 +24,7 @@ pub mod tx;
 pub mod utils;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod vrf;
+pub mod wallet_snapshot;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_wallet;
 pub mod witness;

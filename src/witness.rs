@@ -2,6 +2,7 @@ use crate::error::{Result, YourCoinError};
 use ark_bls12_381::Bls12_381;
 use ark_poly_commit::kzg10::Proof;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 
 /// 见证结构体（简单包装KZG Proof，便于序列化和扩展）
@@ -27,7 +28,18 @@ impl Witness {
     /// 反序列化还原Proof对象
     #[allow(dead_code)]
     pub fn to_proof(&self) -> Result<Proof<Bls12_381>> {
-        Proof::deserialize_uncompressed(&self.proof[..]).map_err(|_| YourCoinError::InvalidWitness)
+        let mut bytes = self.proof.as_slice();
+        let proof = Proof::deserialize_uncompressed(&mut bytes)
+            .map_err(|_| YourCoinError::InvalidWitness)?;
+        if !bytes.is_empty() || proof.random_v.is_some() {
+            return Err(YourCoinError::InvalidWitness);
+        }
+        // Some encodings of the point at infinity deserialize to the same
+        // point. Only the canonical encoding may enter a signed block body.
+        if Self::from_proof(&proof, self.account_idx)?.proof != self.proof {
+            return Err(YourCoinError::InvalidWitness);
+        }
+        Ok(proof)
     }
 
     /// 网络传输：编码为字节
@@ -38,7 +50,12 @@ impl Witness {
     /// 网络接收：字节转见证
     #[allow(dead_code)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        bincode::deserialize(bytes).map_err(|_| YourCoinError::InvalidWitness)
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(1024)
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .map_err(|_| YourCoinError::InvalidWitness)
     }
 }
 
@@ -61,7 +78,12 @@ impl WitnessBatch {
 
     #[allow(dead_code)]
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        bincode::deserialize(bytes).map_err(|_| YourCoinError::InvalidWitness)
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_limit(1024)
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .map_err(|_| YourCoinError::InvalidWitness)
     }
 }
 

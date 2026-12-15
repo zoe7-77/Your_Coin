@@ -23,3 +23,6 @@
 /data/backup/
 
 /web/pkg/
+
+# Offline wallet backups
+*.ycwallet

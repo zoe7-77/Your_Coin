@@ -4,6 +4,9 @@ use crate::ledger::Ledger;
 use crate::witness::{Witness, WitnessBatch};
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of subsequent block heights that may include a signed spend.
+pub const TRANSFER_WINDOW: u64 = 16;
+
 /// Transfer transaction
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferTx {
@@ -12,6 +15,7 @@ pub struct TransferTx {
     pub amt: u64,
     pub nonce: u64,
     pub fee: u64,
+    pub signed_at: u64,
     pub pi_in: Vec<u8>,
     pub pi_out: Vec<u8>,
     pub sig: Vec<u8>,
@@ -33,8 +37,8 @@ impl TransferTx {
         let batch = WitnessBatch::new(vec![out_from, out_to]);
         let pi_out = batch.to_bytes()?;
         let fee = ledger.config.min_fee;
-        let msg =
-            TransferTx::serialize_for_sign(ledger, fee, from, to, amt, nonce, &pi_in, &pi_out)?;
+        let signed_at = ledger.current_round;
+        let msg = Self::serialize_for_sign(ledger, fee, from, to, amt, nonce, signed_at)?;
         let sig = BlsSignature::sign(&keypair.secret, &msg, crate::bls::DST_TX_SIG)
             .to_bytes()
             .to_vec();
@@ -44,6 +48,7 @@ impl TransferTx {
             amt,
             nonce,
             fee,
+            signed_at,
             pi_in,
             pi_out,
             sig,
@@ -58,12 +63,11 @@ impl TransferTx {
         to: usize,
         amt: u64,
         nonce: u64,
-        pi_in: &[u8],
-        pi_out: &[u8],
+        signed_at: u64,
     ) -> Result<Vec<u8>> {
         let recipient = ledger.account_pubkey_bytes(to).unwrap_or_default();
         let tuple = (
-            b"transfer/v3",
+            b"transfer/v4",
             ledger.genesis_id,
             from,
             to,
@@ -71,13 +75,20 @@ impl TransferTx {
             amt,
             fee,
             nonce,
-            pi_in,
-            pi_out,
+            signed_at,
         );
         bincode::serialize(&tuple).map_err(|e| YourCoinError::SerializeError(e.to_string()))
     }
 
-    pub fn verify(&self, ledger: &Ledger) -> Result<()> {
+    // Witnesses are replaceable evidence, never part of the spending authority.
+    fn authorize(&self, ledger: &Ledger) -> Result<()> {
+        if ledger.current_round < self.signed_at
+            || ledger.current_round - self.signed_at > TRANSFER_WINDOW
+        {
+            return Err(YourCoinError::InvalidTx(
+                "transfer outside signed height window".into(),
+            ));
+        }
         if self.from >= ledger.balances.len() {
             return Err(YourCoinError::InvalidAccount);
         }
@@ -105,8 +116,7 @@ impl TransferTx {
             self.to,
             self.amt,
             self.nonce,
-            &self.pi_in,
-            &self.pi_out,
+            self.signed_at,
         )?;
         let pk_bytes = ledger
             .account_pubkey_bytes(self.from)
@@ -118,8 +128,41 @@ impl TransferTx {
             return Err(YourCoinError::InvalidBlsSignature);
         }
 
+        let nonce_cell = ledger
+            .nonces
+            .get(self.from)
+            .ok_or(YourCoinError::InvalidNonce)?;
+        let cur = nonce_cell.load(std::sync::atomic::Ordering::SeqCst);
+        if cur != self.nonce {
+            return Err(YourCoinError::InvalidNonce);
+        }
+        Ok(())
+    }
+
+    /// Rebuild both openings without access to any private key. Only used by
+    /// the pending pool. Consensus must reject invalid proofs as received.
+    pub fn refresh_witnesses(&mut self, ledger: &Ledger) -> Result<()> {
+        self.authorize(ledger)?;
+        let mut next = ledger.clone();
+        next.pay(self.from, self.to, self.amt, self.fee)?;
+        let input = Witness::from_proof(&ledger.gen_witness(self.from)?, self.from)?.to_bytes()?;
+        let output = WitnessBatch::new(vec![
+            Witness::from_proof(&next.gen_witness(self.from)?, self.from)?,
+            Witness::from_proof(&next.gen_witness(self.to)?, self.to)?,
+        ])
+        .to_bytes()?;
+        self.pi_in = input;
+        self.pi_out = output;
+        Ok(())
+    }
+
+    pub fn verify(&self, ledger: &Ledger) -> Result<()> {
+        self.authorize(ledger)?;
         let old_bal = ledger.balances[self.from];
         let witness = Witness::from_bytes(&self.pi_in)?;
+        if witness.account_idx != self.from {
+            return Err(YourCoinError::InvalidWitness);
+        }
         let proof = witness.to_proof()?;
         if !ledger.verify_witness(self.from, old_bal, &proof)? {
             return Err(YourCoinError::InvalidWitness);
@@ -145,14 +188,6 @@ impl TransferTx {
         if !tmp_ledger.verify_witness(self.to, bal_to, &proof_to)? {
             return Err(YourCoinError::InvalidWitness);
         }
-        let nonce_cell = ledger
-            .nonces
-            .get(self.from)
-            .ok_or(YourCoinError::InvalidNonce)?;
-        let cur = nonce_cell.load(std::sync::atomic::Ordering::SeqCst);
-        if cur != self.nonce {
-            return Err(YourCoinError::InvalidNonce);
-        }
         Ok(())
     }
 }
@@ -173,7 +208,7 @@ impl GovProposal {
 
     fn message(chain: [u8; 32], proposer: usize, epoch: u64, cmd: &str) -> Vec<u8> {
         [
-            b"governance/v3".as_slice(),
+            b"governance/v4".as_slice(),
             &chain,
             (proposer as u64).to_le_bytes().as_slice(),
             &epoch.to_le_bytes(),
@@ -227,7 +262,7 @@ pub struct Registration {
     pub sig: Vec<u8>,
 }
 impl Registration {
-    const DOMAIN: &'static [u8] = b"YourCoin/register/v3";
+    const DOMAIN: &'static [u8] = b"YourCoin/register/v4";
     pub fn new(chain: [u8; 32], key: &BlsKeypair) -> Self {
         let public_key = key.public_bytes().to_vec();
         let msg = [chain.as_slice(), &public_key].concat();
@@ -263,6 +298,19 @@ pub enum Tx {
 }
 
 impl Tx {
+    /// Keep pool entries valid for the next proposal. Never call during block replay.
+    pub fn refresh_pending(&mut self, ledger: &Ledger) -> Result<()> {
+        match self {
+            Self::Transfer(t) => {
+                if ledger.current_round >= t.signed_at.saturating_add(TRANSFER_WINDOW) {
+                    return Err(YourCoinError::InvalidTx("expired transfer".into()));
+                }
+                t.refresh_witnesses(ledger)
+            }
+            _ => self.verify(ledger),
+        }
+    }
+
     pub fn signature(&self) -> &[u8] {
         match self {
             Self::Transfer(t) => &t.sig,

@@ -446,7 +446,11 @@ impl eframe::App for WalletApp {
                     .strong(),
                 );
                 if let Ok(l) = self.ledger.read() {
-                    ui.label(format!("转账手续费 {}", l.config.min_fee));
+                    ui.label(format!(
+                        "转账手续费 {} · 签名后 {} 个区块内有效",
+                        l.config.min_fee,
+                        crate::tx::TRANSFER_WINDOW
+                    ));
                     if let Some(key) = &self.keypair {
                         let pk = hex::encode(key.public_bytes());
                         ui.label(format!("BLS {pk}"));

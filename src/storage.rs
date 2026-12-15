@@ -86,9 +86,9 @@ impl Storage {
     }
 
     pub(crate) fn restore_owners(&self, ledger: &mut crate::Ledger) -> Result<()> {
-        let bytes = self.read_record(b"owners-v3")?.ok_or_else(|| {
+        let bytes = self.read_record(b"owners-v4")?.ok_or_else(|| {
             YourCoinError::StorageError(
-                "legacy snapshot lacks owner binding; use a fresh v3 data directory".into(),
+                "legacy snapshot lacks owner binding; use a fresh v4 data directory".into(),
             )
         })?;
         let (id, owners): ([u8; 32], Vec<String>) =
@@ -133,7 +133,7 @@ impl Storage {
         if ledger.balances.len() != nonces.len() || ledger.owners.len() != nonces.len() {
             return Err(YourCoinError::StorageError("account count mismatch".into()));
         }
-        if let Some(previous) = self.read_record(b"owners-v3")? {
+        if let Some(previous) = self.read_record(b"owners-v4")? {
             let (id, owners): ([u8; 32], Vec<String>) = bincode::deserialize(&previous)
                 .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
             if ledger.genesis_id != id || !ledger.owners.starts_with(&owners) {
@@ -144,7 +144,7 @@ impl Storage {
         }
         let mut batch = sled::Batch::default();
         batch.insert(
-            b"owners-v3",
+            b"owners-v4",
             bincode::serialize(&(ledger.genesis_id, &ledger.owners))
                 .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
         );

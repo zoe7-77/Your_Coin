@@ -82,10 +82,12 @@ fn test_verify_pi_out_tampered() {
     tmp.batch_update(&[0, 1], &[50, 50]).unwrap();
     let out_from = Witness::from_proof(&tmp.gen_witness(0).unwrap(), 0).unwrap();
     let mut out_to = Witness::from_proof(&tmp.gen_witness(1).unwrap(), 1).unwrap();
-    // tamper one byte of second witness serialization
+    // A changed length prefix must fail before proof verification.
     let mut bytes = out_to.to_bytes().unwrap();
     bytes[0] ^= 0x01;
-    out_to = Witness::from_bytes(&bytes).unwrap();
+    assert!(Witness::from_bytes(&bytes).is_err());
+    // Keep the framing valid but change the proof itself.
+    out_to.proof[0] ^= 1;
 
     let tx = Tx::new(&ledger, 0, 1, 50, 0, pi_in, out_from, out_to, &keypair).unwrap();
     let err = tx.verify(&ledger).unwrap_err();

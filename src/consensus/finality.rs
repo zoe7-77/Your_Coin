@@ -1,5 +1,5 @@
 use super::*;
-use crate::Storage;
+use crate::{bls::BlsAggSignature, Storage};
 use bincode::Options;
 use libp2p::request_response;
 use serde::{Deserialize, Serialize};
@@ -47,9 +47,9 @@ fn parent_id(ledger: &Ledger) -> Result<[u8; 32]> {
 
 type Id = [u8; 32];
 type Signatures = BTreeMap<usize, Vec<u8>>;
-const PREPARE: &[u8] = b"YourCoin/prepare/v3";
-const COMMIT: &[u8] = b"YourCoin/commit/v3";
-const ORIGIN: &[u8] = b"YourCoin/proposer/v3";
+const PREPARE: &[u8] = b"YourCoin/prepare/v4";
+const COMMIT: &[u8] = b"YourCoin/commit/v4";
+const ORIGIN: &[u8] = b"YourCoin/proposer/v4";
 const MAX_BODY: usize = 768 * 1024;
 
 fn invalid() -> YourCoinError {
@@ -85,7 +85,9 @@ struct Proposal {
 struct Certificate {
     proposal: Proposal,
     view: u64,
-    signatures: Signatures,
+    // One bit per committee position, bounded by Config::validate (256).
+    signers: [u8; 32],
+    signature: Vec<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -116,8 +118,10 @@ fn quorum(n: usize) -> usize {
     n * 2 / 3 + 1
 }
 
-fn vote_bytes(view: u64, id: &Id) -> Vec<u8> {
-    [view.to_le_bytes().as_slice(), id].concat()
+// Augment each vote with the signer's canonical key. The committee has
+// distinct keys but does not require a separate BLS proof of possession.
+fn vote_bytes(pk: &PublicKey, view: u64, id: &Id) -> Vec<u8> {
+    [pk.to_bytes().as_slice(), view.to_le_bytes().as_slice(), id].concat()
 }
 
 impl Block {
@@ -211,20 +215,32 @@ impl<'a> Committee<'a> {
         if c.view < c.proposal.block.slot
             || c.view > now
             || c.view % l.config.block_time_secs != 0
-            || c.signatures.len() < quorum(self.keys.len())
-            || c.signatures.len() > self.keys.len()
+            || c.signature.len() != crate::bls::SIGNATURE_LEN
         {
             return Err(invalid());
         }
-        let message = vote_bytes(c.view, &c.proposal.block.id()?);
-        for (&i, sig) in &c.signatures {
-            if !self
-                .keys
-                .get(i)
-                .is_some_and(|pk| valid(pk, sig, &message, domain))
-            {
-                return Err(invalid());
+        let mut voters = Vec::new();
+        for (byte, mask) in c.signers.iter().enumerate() {
+            for bit in 0..8 {
+                if mask & (1 << bit) != 0 {
+                    voters.push(self.keys.get(byte * 8 + bit).ok_or_else(invalid)?);
+                }
             }
+        }
+        if voters.len() < quorum(self.keys.len()) {
+            return Err(invalid());
+        }
+        let id = c.proposal.block.id()?;
+        let messages: Vec<_> = voters
+            .iter()
+            .map(|pk| vote_bytes(pk, c.view, &id))
+            .collect();
+        let refs: Vec<_> = messages.iter().map(Vec::as_slice).collect();
+        let signature = blst::min_pk::Signature::from_bytes(&c.signature).map_err(|_| invalid())?;
+        if signature.aggregate_verify(true, &refs, domain, &voters, true)
+            != blst::BLST_ERROR::BLST_SUCCESS
+        {
+            return Err(invalid());
         }
         self.stage(l, &c.proposal, now)
     }
@@ -299,16 +315,24 @@ impl Ballot {
             commit: BTreeMap::new(),
         })
     }
-    fn certificate(&self, view: u64, commit: bool) -> Certificate {
-        Certificate {
+    fn certificate(&self, view: u64, commit: bool) -> Result<Certificate> {
+        let votes = if commit { &self.commit } else { &self.prepare };
+        let mut signers = [0u8; 32];
+        let mut signatures = Vec::with_capacity(votes.len());
+        for (&idx, bytes) in votes {
+            *signers.get_mut(idx / 8).ok_or_else(invalid)? |= 1 << (idx % 8);
+            signatures.push(BlsSignature::from_bytes(bytes).ok_or_else(invalid)?);
+        }
+        let signature = BlsAggSignature::aggregate(&signatures)
+            .ok_or_else(invalid)?
+            .to_bytes()
+            .to_vec();
+        Ok(Certificate {
             proposal: self.proposal.clone(),
             view,
-            signatures: if commit {
-                self.commit.clone()
-            } else {
-                self.prepare.clone()
-            },
-        }
+            signers,
+            signature,
+        })
     }
     fn add(&mut self, keys: &[PublicKey], view: u64, index: usize, commit: bool, sig: Vec<u8>) {
         let (votes, domain) = if commit {
@@ -319,7 +343,7 @@ impl Ballot {
         if !votes.contains_key(&index)
             && keys
                 .get(index)
-                .is_some_and(|k| valid(k, &sig, &vote_bytes(view, &self.id), domain))
+                .is_some_and(|k| valid(k, &sig, &vote_bytes(k, view, &self.id), domain))
         {
             votes.insert(index, sig);
         }
@@ -341,7 +365,7 @@ fn broadcast_vote(
     let id = ballot.id;
     let sig = sign(
         key,
-        &vote_bytes(view, &id),
+        &vote_bytes(&key.public, view, &id),
         if commit { COMMIT } else { PREPARE },
     );
     let votes = if commit {
@@ -673,7 +697,7 @@ pub async fn run_persistent_committee(
             if b.prepare.len() >= quorum(keys.len())
                 && safety.locked.as_ref().is_none_or(|c| c.view < view)
             {
-                let cert = b.certificate(view, false);
+                let cert = b.certificate(view, false)?;
                 safety.lock(cert.clone())?;
                 safety.flush(db)?;
                 node.broadcast(wire(&Wire::Prepared(cert))?);
@@ -682,7 +706,7 @@ pub async fn run_persistent_committee(
                 broadcast_vote(&mut node, b, &key, me, view, true)?;
             }
             if b.commit.len() >= quorum(keys.len()) {
-                finalized = Some(b.certificate(view, true));
+                finalized = Some(b.certificate(view, true)?);
             }
         }
         let Some(cert) = finalized else { continue };
@@ -713,7 +737,7 @@ pub async fn run_persistent_committee(
         *live = next;
         pool.lock()
             .map_err(poisoned)?
-            .retain(|tx| tx.verify(&live).is_ok());
+            .retain_mut(|tx| tx.refresh_pending(&live).is_ok());
         drop(live);
         if let Some(m) = &metrics {
             m.blocks.inc();
@@ -775,37 +799,64 @@ mod tests {
         };
         assert!(committee.stage(&ledger, &propose(1), 8).is_err());
         let mut b = Ballot::new(propose(0)).unwrap();
-        let message = vote_bytes(8, &b.id);
+        let id = b.id;
+        let message = |i: usize| vote_bytes(&public[i], 8, &id);
         for i in [0, 1, 1, 2] {
-            b.add(&public, 8, i, true, sign(&keys[i.min(1)], &message, COMMIT));
+            b.add(
+                &public,
+                8,
+                i,
+                true,
+                sign(&keys[i.min(1)], &message(i), COMMIT),
+            );
         }
         assert_eq!(b.commit.len(), 2);
         assert!(committee
-            .verify(&ledger, &b.certificate(8, true), 8, COMMIT)
+            .verify(&ledger, &b.certificate(8, true).unwrap(), 8, COMMIT)
             .is_err());
-        b.add(&public, 8, 2, true, sign(&keys[2], &message, COMMIT));
-        let cert = b.certificate(8, true);
+        b.add(&public, 8, 2, true, sign(&keys[2], &message(2), COMMIT));
+        let cert = b.certificate(8, true).unwrap();
+        assert_eq!(cert.signers[0], 0b111);
+        assert_eq!(cert.signature.len(), 96);
+        let mut corrupted = cert.clone();
+        corrupted.signature[0] ^= 1;
+        assert!(committee.verify(&ledger, &corrupted, 8, COMMIT).is_err());
+        for mask in [0b011, 0b1011, 0b1111, 0b10000111] {
+            let mut forged = cert.clone();
+            forged.signers[0] = mask;
+            assert!(committee.verify(&ledger, &forged, 8, COMMIT).is_err());
+        }
         assert!(committee.verify(&ledger, &cert, 8, PREPARE).is_err());
         assert!(committee.verify(&ledger, &cert, 6, COMMIT).is_err());
         let next = committee.verify(&ledger, &cert, 8, COMMIT).unwrap();
         assert!(committee.verify(&next, &cert, 10, COMMIT).is_err());
 
         for (i, key) in keys.iter().take(3).enumerate() {
-            b.add(&public, 8, i, false, sign(key, &message, PREPARE));
+            b.add(&public, 8, i, false, sign(key, &message(i), PREPARE));
         }
         let mut state = Safety::default();
         state.prepare(8, b.id).unwrap();
         assert!(state.prepare(8, [0; 32]).is_err());
-        state.lock(b.certificate(8, false)).unwrap();
+        state.lock(b.certificate(8, false).unwrap()).unwrap();
         let dir = tempfile::tempdir().unwrap();
         state
             .flush(Some(&Storage::open(dir.path()).unwrap()))
             .unwrap();
-        let bytes = Storage::open(dir.path())
-            .unwrap()
-            .vote_state()
-            .unwrap()
-            .unwrap();
+        // sled can hold the exclusive lock briefly after the last handle drops.
+        // Reopen the same database, never fall back to a new one.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reopened = loop {
+            match Storage::open(dir.path()) {
+                Ok(db) => break db,
+                Err(YourCoinError::StorageError(e))
+                    if e.contains("could not acquire lock") && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("reopen failed: {e}"),
+            }
+        };
+        let bytes = reopened.vote_state().unwrap().unwrap();
         let mut restored: Safety = decode(&bytes).unwrap();
         assert!(restored.can_commit(8, b.id));
         assert!(!restored.can_commit(8, [0; 32]));

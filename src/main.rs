@@ -214,6 +214,9 @@ async fn main() -> Result<()> {
                     metrics.txs.inc_by(accepted.len() as u64);
                 }
                 queue.drain(..batch.len());
+                if !accepted.is_empty() {
+                    queue.retain_mut(|tx| tx.refresh_pending(&live).is_ok());
+                }
             }
         });
         None

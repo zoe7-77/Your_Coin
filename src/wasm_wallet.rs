@@ -82,16 +82,7 @@ pub struct NodeWallet {
     key: BlsKeypair,
 }
 
-#[derive(serde::Deserialize)]
-struct Snapshot {
-    chain_id: [u8; 32],
-    fee: u64,
-    balances: Vec<u64>,
-    accounts: Vec<String>,
-    nonces: Vec<u64>,
-    commitment: String,
-    kzg_hash: String,
-}
+use crate::wallet_snapshot::Snapshot;
 
 #[wasm_bindgen]
 impl NodeWallet {
@@ -112,61 +103,17 @@ impl NodeWallet {
     pub fn register(&self, json: &str) -> Result<String, JsError> {
         let s: Snapshot = serde_json::from_str(json)?;
         Ok(serde_json::to_string(&crate::tx::Registration::new(
-            s.chain_id, &self.key,
+            s.chain_id(),
+            &self.key,
         ))?)
     }
 
     // Parse the original JSON in Rust to preserve the exact 64-bit balance and nonce.
     pub fn sign(&self, json: &str, from: usize, to: usize, amount: u64) -> Result<String, JsError> {
-        use ark_serialize::CanonicalSerialize;
-        let s: Snapshot = serde_json::from_str(json)?;
-        let mut cfg = Config::default();
-        if s.kzg_hash != cfg.kzg_params_hash
-            || s.balances.len() != s.nonces.len()
-            || from == 0
-            || from >= s.balances.len()
-            || from == to
-            || to == 0
-            || to >= s.balances.len()
-            || amount == 0
-            || s.accounts.get(from).map(String::as_str) != Some(self.public_key().as_str())
-        {
-            return Err(JsError::new("账户、金额或节点参数不匹配"));
-        }
-        cfg.initial_balances = s
-            .accounts
-            .into_iter()
-            .zip(s.balances.iter().copied())
-            .collect();
-        cfg.min_fee = s.fee;
-        let mut ledger = Ledger::new(s.balances, &cfg)?;
-        ledger.genesis_id = s.chain_id;
-        let mut root = Vec::new();
-        ledger
-            .commitment
-            .serialize_uncompressed(&mut root)
-            .map_err(|_| JsError::new("承诺编码失败"))?;
-        if hex::encode(root) != s.commitment {
-            return Err(JsError::new("节点余额与承诺不一致"));
-        }
-        let nonce = s.nonces[from];
-        ledger.nonces[from].store(nonce, Ordering::SeqCst);
-        let input = Witness::from_proof(&ledger.gen_witness(from)?, from)?.to_bytes()?;
-        let mut next = ledger.clone();
-        next.pay(from, to, amount, s.fee)?;
-        let tx = Tx::new(
-            &ledger,
-            from,
-            to,
-            amount,
-            nonce,
-            input,
-            Witness::from_proof(&next.gen_witness(from)?, from)?,
-            Witness::from_proof(&next.gen_witness(to)?, to)?,
-            &self.key,
-        )?;
-        tx.verify(&ledger)?;
-        let Tx::Transfer(t) = tx else { unreachable!() };
-        Ok(serde_json::to_string(&t)?)
+        let snapshot: Snapshot = serde_json::from_str(json)?;
+        let tx = snapshot
+            .sign(&self.key, from, to, amount, None)
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(serde_json::to_string(&tx)?)
     }
 }

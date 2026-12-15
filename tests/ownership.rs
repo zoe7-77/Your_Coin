@@ -141,3 +141,98 @@ fn reject_unbound_legacy_snapshots_and_invalid_genesis_keys() {
     cfg.initial_balances[2].0 = "00".repeat(48);
     assert!(cfg.validate_genesis().is_err());
 }
+
+#[test]
+fn only_proofs_can_change_during_the_signed_window() {
+    use your_coin::tx::TRANSFER_WINDOW;
+    let (cfg, keys) = setup(4);
+    let mut l = Ledger::new(balances(&cfg), &cfg).unwrap();
+    l.set_current_round(42);
+    let mut waiting = spend(&l, &keys[0], 1, 2, 15);
+    let original = waiting.signature().to_owned();
+    let unrelated = spend(&l, &keys[2], 3, 4, 9);
+    l.set_current_round(43);
+    assert_eq!(apply_batch(&mut l, &[unrelated]).len(), 1);
+    assert!(waiting.verify(&l).is_err());
+    assert!(apply_batch(&mut l, &[waiting.clone()]).is_empty());
+    waiting.refresh_pending(&l).unwrap();
+    assert_eq!(waiting.signature(), original);
+    waiting.verify(&l).unwrap();
+    for i in 0..5 {
+        let mut tampered = waiting.clone();
+        let Tx::Transfer(t) = &mut tampered else {
+            unreachable!()
+        };
+        match i {
+            0 => t.amt += 1,
+            1 => t.to = 4,
+            2 => t.signed_at += 1,
+            3 => t.nonce += 1,
+            _ => t.fee += 1,
+        }
+        assert!(tampered.refresh_pending(&l).is_err());
+    }
+    let mut invalid = waiting.clone();
+    let Tx::Transfer(t) = &mut invalid else {
+        unreachable!()
+    };
+    t.pi_out.push(0);
+    assert!(invalid.verify(&l).is_err());
+    let mut replay = l.clone();
+    assert_eq!(apply_batch(&mut replay, &[waiting.clone()]).len(), 1);
+    assert!(waiting.refresh_pending(&replay).is_err());
+    l.set_current_round(42 + TRANSFER_WINDOW);
+    waiting.verify(&l).unwrap();
+    assert!(waiting.refresh_pending(&l).is_err());
+    l.set_current_round(43 + TRANSFER_WINDOW);
+    assert!(waiting.verify(&l).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_transfer_survives_certification_of_another_block() {
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex, RwLock},
+        time::Duration,
+    };
+    use your_coin::{consensus::run_persistent_committee, p2p::P2PNode, vrf::VrfKeypair};
+    let (mut cfg, keys) = setup(4);
+    cfg.initial_stakes = vec![(1, 10)];
+    let vrf = VrfKeypair::for_validator(&keys[0]).unwrap();
+    cfg.validator_vrf_keys = vec![hex::encode(&vrf.pk)];
+    cfg.block_time_secs = 1;
+    cfg.max_block_size = 800;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Storage::open(dir.path()).unwrap();
+    let l = Ledger::new_with_store(balances(&cfg), Some(&store), &cfg).unwrap();
+    let a = spend(&l, &keys[0], 1, 2, 10);
+    let b = spend(&l, &keys[2], 3, 4, 20);
+    let ids = [&a, &b].map(|t| hex::encode(Sha256::digest(t.signature())));
+    let pool = Arc::new(Mutex::new(VecDeque::from([a, b])));
+    let live = Arc::new(RwLock::new(l));
+    let node =
+        P2PNode::ephemeral("/ip4/127.0.0.1/tcp/0".parse().unwrap(), cfg.gossip_params()).unwrap();
+    let committee = [keys[0].public];
+    let session = run_persistent_committee(
+        node,
+        live.clone(),
+        pool.clone(),
+        keys[0].clone(),
+        vrf,
+        1,
+        &committee,
+        None,
+        None,
+        Some(store.clone()),
+    );
+    tokio::select! {
+        result=session=>panic!("validator exited: {result:?}"),
+        _=tokio::time::sleep(Duration::from_secs(25))=>panic!("second receipt missing"),
+        _=async {while store.receipt(&ids[1]).unwrap().is_none(){tokio::time::sleep(Duration::from_millis(100)).await;}}=>{}
+    }
+    assert_eq!(store.receipt(&ids[0]).unwrap(), Some(1));
+    assert_eq!(store.receipt(&ids[1]).unwrap(), Some(2));
+    assert_eq!(live.read().unwrap().balances, [804, 278, 110, 78, 120]);
+    assert!(pool.lock().unwrap().is_empty());
+}

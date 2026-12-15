@@ -62,7 +62,7 @@ async function submit(s, to, amount) {
     if (to === s.from || !state.accounts[to] || !/^([0-9a-f]{96})$/.test(state.accounts[to]))
         throw Error('请选择其他已有公钥的账户');
     if (amount + BigInt(state.fee_display) > BigInt(state.display[s.from])) throw Error('余额不足');
-    if (!confirm(state.chain + ' · 账户 ' + s.from + ' → ' + to + '\n收款公钥 ' + state.accounts[to] + '\n确认转账 ' + amount + '，另付手续费 ' + state.fee_display + '？')) return;
+    if (!confirm(state.chain + ' · 账户 ' + s.from + ' → ' + to + '\n收款公钥 ' + state.accounts[to] + '\n确认转账 ' + amount + '，另付手续费 ' + state.fee_display + '？\n签名后 16 个区块内有效，节点可更新见证。')) return;
     const signed = s.wallet.sign(raw, s.from, to, amount);
     const hash = await crypto.subtle.digest('SHA-256', Uint8Array.from(JSON.parse(signed).sig));
     const id = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2,'0')).join('');

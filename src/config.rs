@@ -111,7 +111,7 @@ impl Config {
     pub fn genesis_id(&self) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let bytes = bincode::serialize(&(
-            b"YourCoin/genesis/v3",
+            b"YourCoin/genesis/v4",
             &self.chain_name,
             self.genesis_time,
             &self.initial_balances,

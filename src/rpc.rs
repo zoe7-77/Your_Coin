@@ -213,20 +213,21 @@ async fn handle_request(
                         .unwrap());
                 }
             };
-            let valid = {
-                let led = match ledger.read() {
-                    Ok(l) => l,
-                    Err(_) => {
-                        return Ok(Response::builder()
-                            .status(StatusCode::INTERNAL_SERVER_ERROR)
-                            .body(Body::from("ledger lock"))
-                            .unwrap());
-                    }
-                };
-                tx.verify(&led).is_ok()
-                    && bincode::serialized_size(&tx)
-                        .is_ok_and(|size| size + 8 <= led.config.max_block_size as u64)
+            // Keep the same parent through admission. The commit path takes
+            // these locks in the same order and refreshes the remaining pool.
+            let led = match ledger.read() {
+                Ok(l) => l,
+                Err(_) => {
+                    return Ok(Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from("ledger lock"))
+                        .unwrap());
+                }
             };
+            let valid = !matches!(&tx,Tx::Transfer(t) if led.current_round>=t.signed_at.saturating_add(crate::tx::TRANSFER_WINDOW))
+                && tx.verify(&led).is_ok()
+                && bincode::serialized_size(&tx)
+                    .is_ok_and(|size| size + 8 <= led.config.max_block_size as u64);
             if !valid {
                 return Ok(Response::builder()
                     .status(StatusCode::BAD_REQUEST)

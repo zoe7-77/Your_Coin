@@ -19,10 +19,10 @@ pub const DST_BLOCK_SIG: &[u8] = b"YourCoin:BlockSig";
 pub const DST_GOV_SIG: &[u8] = b"YourCoin:GovSig";
 const ARGON2_M_COST: u32 = 64 * 1024; // 64 MiB
 
-fn write_secret(path: &Path, data: &[u8]) -> io::Result<()> {
+fn write_secret(path: &Path, data: &[u8], exclusive: bool) -> io::Result<()> {
     use std::io::Write;
     let mut options = fs::OpenOptions::new();
-    options.create(true).write(true);
+    options.create(true).create_new(exclusive).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -106,10 +106,10 @@ impl BlsKeypair {
     pub fn save_to_hex_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
         log::warn!("save_to_hex_file is insecure: key stored unencrypted");
         let hex_str = Zeroizing::new(hex::encode(&*Zeroizing::new(self.secret_bytes())));
-        write_secret(path.as_ref(), hex_str.as_bytes())
+        write_secret(path.as_ref(), hex_str.as_bytes(), false)
     }
 
-    /// 将私钥使用密码加密后保存
+    /// Create a new encrypted backup. Never overwrite an existing file.
     pub fn save_to_encrypted_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -151,7 +151,7 @@ impl BlsKeypair {
         out.extend_from_slice(&self.public_bytes());
         out.extend_from_slice(&ciphertext);
         key.zeroize();
-        write_secret(path.as_ref(), hex::encode(out).as_bytes())
+        write_secret(path.as_ref(), hex::encode(out).as_bytes(), true)
     }
 
     /// 从加密文件加载私钥
@@ -229,7 +229,9 @@ impl BlsSignature {
     /// 签名反序列化
     #[allow(dead_code)]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        Signature::from_bytes(bytes).ok().map(|sig| Self { sig })
+        // A receipt hashes the wire signature. Accept only its canonical encoding.
+        let sig = Signature::from_bytes(bytes).ok()?;
+        (sig.to_bytes() == bytes).then_some(Self { sig })
     }
 }
 
