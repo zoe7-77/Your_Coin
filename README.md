@@ -70,7 +70,7 @@ cargo run --bin your_coin_bin
 ```
 
 * On first launch, import an existing BLS key or generate a new one (memory only, not written to disk).
-* Data auto-saved in `data/`, each block auto-backed-up to `data/backup/`.
+* The node saves changed account pages to `data/` and mirrors committed batches to `data/backup-v5/`.
 * Optional DHT archiving requires peers.
 * KZG params specified via `kzg_params.bin`; regenerate to expand account capacity.
 * Network params adjustable (see `config.toml`).
@@ -163,7 +163,7 @@ The node requires `config.toml`. Omitted fields inherit defaults. Unknown fields
 Archive data uses a built-in Kademlia DHT; you can change `archive_listen` address in `config.toml`.
 To connect to other archive nodes, fill in their `Multiaddr` in the `archive_boot_nodes` list.
 
-Node data is auto-saved to `data/` and backed up to `data/backup/` after each block. If you need to restore, ensure the node is stopped or the DB is closed, otherwise file locks may cause recovery to fail.
+The first write upgrades legacy v5 account storage to pages. Back up the stopped node before upgrading. Older binaries cannot read the new layout. The wire protocol and checkpoint format remain v5. The local mirror at `data/backup-v5/` is reconciled at startup. Check the logs for failures and maintain a separate offline backup. Never restore a validator from a stale voting lock. See [V5.md](V5.md).
 
 ### KZG Parameter File
 
@@ -350,7 +350,7 @@ cargo run --bin your_coin_bin
 ```
 
 * 首次运行可导入已有BLS密钥或生成新密钥（只存内存，不写磁盘）。
-* 数据自动保存`data/`，每区块自动备份`data/backup/`。
+* 节点按页保存到 `data/`，并将变更同步到 `data/backup-v5/`。
 * 可选的 DHT 归档需要可用对端。
 * KZG参数通过`kzg_params.bin`指定，若需扩展账户数可重新生成。
 * 网络参数可调节（见`config.toml`）。
@@ -446,7 +446,7 @@ cargo run --bin your_coin_bin
 归档数据通过内置的 Kademlia DHT 存储，可在 `config.toml` 修改 `archive_listen` 地址。
 若要连接其他归档节点，可在 `archive_boot_nodes` 列表填写对方的 `Multiaddr`。
 
-节点数据会自动保存到 `data/` 目录，并在每个区块产生后备份到 `data/backup/`，若意外丢失可从备份目录恢复。
+首次写入会升级旧版 v5 数据库。先停机备份，旧程序无法读取新布局。节点启动时核对 `data/backup-v5/`，之后同步增量变更。请监控备份错误并保留独立离线副本，详见 [V5.md](V5.md)。
 恢复前请确保节点已停止或数据库文件已关闭，否则文件可能被锁定导致恢复失败。
 
 ### KZG 参数文件

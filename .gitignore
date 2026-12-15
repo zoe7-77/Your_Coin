@@ -21,6 +21,8 @@
 /p2p.key
 /node.key
 /data/backup/
+/data/backup-v5/
+/data/blobs/
 
 /web/pkg/
 

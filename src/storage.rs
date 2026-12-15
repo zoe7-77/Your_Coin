@@ -1,23 +1,44 @@
+mod backup;
+mod pages;
 use crate::error::{Result, YourCoinError};
 use sled::Db;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone)]
 pub struct Storage {
+    revision: std::sync::Arc<std::sync::Mutex<()>>,
+    pages: pages::Cache,
     db: Db,
-    path: PathBuf,
+    mirror: backup::Mirror,
+    archive: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl Storage {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let db = sled::open(&path).map_err(|e| YourCoinError::StorageError(e.to_string()))?;
         Ok(Self {
+            revision: Default::default(),
+            pages: Default::default(),
             db,
-            path: path.as_ref().to_path_buf(),
+            mirror: Default::default(),
+            archive: Default::default(),
         })
     }
 
+    // Hold across all columns of a restore, including the legacy migration path.
+    pub(crate) fn revision(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.revision
+            .lock()
+            .map_err(|_| checkpoint_error("ledger revision lock poisoned"))
+    }
+    pub(crate) fn initialize(&self, ledger: &crate::Ledger) -> Result<()> {
+        self.commit_pages(ledger, sled::Batch::default())
+    }
+
     pub fn load_balances(&self) -> Result<Option<Vec<u64>>> {
+        if let Some(s) = self.pages()?.as_ref() {
+            return Ok(Some(s.data.balances.clone()));
+        }
         if let Some(bytes) = self
             .db
             .get("balances")
@@ -60,14 +81,17 @@ impl Storage {
     }
 
     pub(crate) fn save_vote_state(&self, state: &[u8]) -> Result<()> {
-        self.db
-            .insert(b"vote-lock", state)
-            .and_then(|_| self.db.flush())
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.put(b"vote-lock", state)
     }
 
     pub(crate) fn restore_metadata(&self, ledger: &mut crate::Ledger) -> Result<()> {
+        if let Some(s) = self.pages()?.as_ref() {
+            ledger.chain = s.head.chain.clone();
+            ledger.last_active = s.data.active.clone();
+            ledger.last_checked = s.head.last_checked;
+            ledger.recycled = s.head.recycled.clone();
+            return Ok(());
+        }
         if let Some(bytes) = self.read_record(b"chain-meta")? {
             (
                 ledger.chain,
@@ -86,13 +110,18 @@ impl Storage {
     }
 
     pub(crate) fn restore_owners(&self, ledger: &mut crate::Ledger) -> Result<()> {
-        let bytes = self.read_record(b"owners-v5")?.ok_or_else(|| {
-            YourCoinError::StorageError(
-                "legacy snapshot lacks owner binding; use a fresh v5 data directory".into(),
-            )
-        })?;
-        let (id, owners): ([u8; 32], Vec<String>) =
-            bincode::deserialize(&bytes).map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+        let (id, owners) = if let Some(s) = self.pages()?.as_ref() {
+            (s.head.genesis, s.owners.clone())
+        } else {
+            let bytes = self.read_record(b"owners-v5")?.ok_or_else(|| {
+                YourCoinError::StorageError(
+                    "legacy snapshot lacks owner binding; use a fresh v5 data directory".into(),
+                )
+            })?;
+            let (id, owners): ([u8; 32], Vec<String>) = bincode::deserialize(&bytes)
+                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
+            (id, owners)
+        };
         if id != ledger.genesis_id
             || !owners.starts_with(&ledger.owners)
             || owners.len() != ledger.balances.len()
@@ -125,43 +154,12 @@ impl Storage {
         certificate: Option<&[u8]>,
     ) -> Result<()> {
         use sha2::{Digest, Sha256};
-        let nonces: Vec<_> = ledger
-            .nonces
-            .iter()
-            .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
-            .collect();
-        if ledger.balances.len() != nonces.len() || ledger.owners.len() != nonces.len() {
-            return Err(YourCoinError::StorageError("account count mismatch".into()));
-        }
-        if let Some(previous) = self.read_record(b"owners-v5")? {
-            let (id, owners): ([u8; 32], Vec<String>) = bincode::deserialize(&previous)
-                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-            if ledger.genesis_id != id || !ledger.owners.starts_with(&owners) {
-                return Err(YourCoinError::StorageError(
-                    "cannot reassign an account".into(),
-                ));
-            }
-        }
+        let _revision = self.revision()?;
         let mut batch = sled::Batch::default();
-        batch.insert(
-            b"owners-v5",
-            bincode::serialize(&(ledger.genesis_id, &ledger.owners))
-                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
-        );
         if let Some(bytes) = certificate {
             batch.insert(format!("cert/{}", ledger.current_round).as_bytes(), bytes);
             batch.remove(b"vote-lock");
         }
-        batch.insert(
-            b"chain-meta",
-            bincode::serialize(&(
-                &ledger.chain,
-                &ledger.last_active,
-                ledger.last_checked,
-                &ledger.recycled,
-            ))
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
-        );
         for tx in txs {
             if let crate::Tx::Transfer(t) = tx {
                 let id = hex::encode(Sha256::digest(&t.sig));
@@ -171,31 +169,13 @@ impl Storage {
                 );
             }
         }
-        batch.insert(
-            b"stakes",
-            bincode::serialize(&(&ledger.stakes, ledger.current_round))
-                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
-        );
-        batch.insert(
-            b"governance",
-            bincode::serialize(&ledger.governance)
-                .map_err(|e| YourCoinError::StorageError(e.to_string()))?,
-        );
-        for (key, values) in [("balances", &ledger.balances), ("nonces", &nonces)] {
-            let bytes = bincode::serialize(values)
-                .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-            batch.insert(key.as_bytes(), bytes);
-        }
-        self.db
-            .apply_batch(batch)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.commit_pages(ledger, batch)
     }
 
     pub(crate) fn load_stakes(&self) -> Result<Option<(Vec<u64>, u64)>> {
+        if let Some(s) = self.pages()?.as_ref() {
+            return Ok(Some((s.data.stakes.clone(), s.head.round)));
+        }
         self.db
             .get("stakes")
             .map_err(|e| YourCoinError::StorageError(e.to_string()))?
@@ -206,6 +186,9 @@ impl Storage {
     }
 
     pub(crate) fn load_governance(&self) -> Result<crate::ledger::Governance> {
+        if let Some(s) = self.pages()?.as_ref() {
+            return Ok(s.head.governance.clone());
+        }
         match self
             .db
             .get("governance")
@@ -219,18 +202,20 @@ impl Storage {
     }
 
     pub fn save_balances(&self, balances: &[u64]) -> Result<()> {
+        let _revision = self.revision()?;
+        let guard = self.pages()?;
+        if guard.is_some() {
+            return Err(checkpoint_error("use save_accounts for paged databases"));
+        }
         let bytes =
             bincode::serialize(balances).map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .insert("balances", bytes)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.put(b"balances", &bytes)
     }
 
     pub fn load_nonces(&self) -> Result<Option<Vec<u64>>> {
+        if let Some(s) = self.pages()?.as_ref() {
+            return Ok(Some(s.data.nonces.clone()));
+        }
         if let Some(bytes) = self
             .db
             .get("nonces")
@@ -245,15 +230,14 @@ impl Storage {
     }
 
     pub fn save_nonces(&self, nonces: &[u64]) -> Result<()> {
+        let _revision = self.revision()?;
+        let guard = self.pages()?;
+        if guard.is_some() {
+            return Err(checkpoint_error("use save_accounts for paged databases"));
+        }
         let bytes =
             bincode::serialize(nonces).map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .insert("nonces", bytes)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.put(b"nonces", &bytes)
     }
 
     pub fn load_registration(&self) -> Result<Option<Vec<u8>>> {
@@ -269,67 +253,19 @@ impl Storage {
     }
 
     pub fn save_registration(&self, data: &[u8]) -> Result<()> {
-        self.db
-            .insert("registration", data)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.put(b"registration", data)
     }
 
     pub fn append_cid(&self, cid: &str) -> Result<()> {
-        let tree = self
-            .db
-            .open_tree("cids")
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        let key = self
-            .db
-            .generate_id()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?
-            .to_be_bytes();
-        tree.insert(key, cid.as_bytes())
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.append("cids", cid.as_bytes())
     }
 
     pub fn append_commitment(&self, commitment: &[u8]) -> Result<()> {
-        let tree = self
-            .db
-            .open_tree("commits")
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        let key = self
-            .db
-            .generate_id()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?
-            .to_be_bytes();
-        tree.insert(key, commitment)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.append("commits", commitment)
     }
 
     pub fn append_txs(&self, tx_bytes: &[u8]) -> Result<()> {
-        let tree = self
-            .db
-            .open_tree("txs")
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        let key = self
-            .db
-            .generate_id()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?
-            .to_be_bytes();
-        tree.insert(key, tx_bytes)
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-        Ok(())
+        self.append("txs", tx_bytes)
     }
 
     pub fn list_cids(&self) -> Result<Vec<String>> {
@@ -370,71 +306,6 @@ impl Storage {
         }
         Ok(out)
     }
-
-    /// 备份当前数据库文件到指定目录
-    pub fn backup_to<P: AsRef<Path>>(&self, dir: P) -> Result<()> {
-        let dir = dir.as_ref();
-        std::fs::create_dir_all(dir)?;
-        for entry in std::fs::read_dir(&self.path)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                let dest = dir.join(entry.file_name());
-                std::fs::copy(entry.path(), dest)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// 从备份目录恢复数据库（覆盖当前目录）
-    pub fn restore_from<P: AsRef<Path>>(&mut self, dir: P) -> Result<()> {
-        let dir = dir.as_ref();
-
-        self.db
-            .flush()
-            .map_err(|e| YourCoinError::StorageError(e.to_string()))?;
-
-        let backup = self.path.with_extension("bak");
-        if backup.exists() {
-            std::fs::remove_dir_all(&backup)?;
-        }
-        if self.path.exists() {
-            std::fs::rename(&self.path, &backup)?;
-        }
-
-        if let Err(e) = copy_dir(dir, &self.path) {
-            let _ = std::fs::rename(&backup, &self.path);
-            return Err(YourCoinError::FileIO(e.to_string()));
-        }
-
-        match sled::open(&self.path) {
-            Ok(db) => {
-                let _old = std::mem::replace(&mut self.db, db);
-                let _ = std::fs::remove_dir_all(&backup);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&self.path);
-                let _ = std::fs::rename(&backup, &self.path);
-                let _ = std::mem::replace(
-                    &mut self.db,
-                    sled::open(&self.path)
-                        .map_err(|e2| YourCoinError::StorageError(e2.to_string()))?,
-                );
-                Err(YourCoinError::StorageError(e.to_string()))
-            }
-        }
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() {
-            std::fs::copy(entry.path(), to.join(entry.file_name()))?;
-        }
-    }
-    Ok(())
 }
 
 const RECORDS: [&str; 6] = [
@@ -474,12 +345,21 @@ impl Storage {
             .certified_block(height)?
             .ok_or_else(|| checkpoint_error("missing certified tip"))?;
         crate::consensus::check_tip(&l, &cert)?;
-        let mut records: [Vec<u8>; 6] = Default::default();
-        for (k, v) in RECORDS.iter().zip(&mut records) {
-            *v = self
-                .read_record(k.as_bytes())?
-                .ok_or_else(|| checkpoint_error("incomplete ledger"))?;
-        }
+        // Keep the portable checkpoint schema independent of disk layout.
+        let nonces: Vec<_> = l
+            .nonces
+            .iter()
+            .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+            .collect();
+        let records = [
+            bincode::serialize(&l.balances).map_err(checkpoint_error)?,
+            bincode::serialize(&nonces).map_err(checkpoint_error)?,
+            bincode::serialize(&(&l.stakes, l.current_round)).map_err(checkpoint_error)?,
+            bincode::serialize(&(l.genesis_id(), l.owners())).map_err(checkpoint_error)?,
+            bincode::serialize(&(&l.chain, &l.last_active, l.last_checked, &l.recycled))
+                .map_err(checkpoint_error)?,
+            bincode::serialize(&l.governance).map_err(checkpoint_error)?,
+        ];
         let data = bincode::serialize(&Checkpoint {
             genesis: l.genesis_id(),
             height,
@@ -496,6 +376,7 @@ impl Storage {
     pub fn import_checkpoint(&self, cfg: &crate::Config, data: &[u8], pin: &str) -> Result<u64> {
         use bincode::Options;
         use sha2::{Digest, Sha256};
+        let _revision = self.revision()?;
         if !self.db.is_empty()
             || data.len() as u64 > MAX_CHECKPOINT
             || hex::encode(Sha256::digest(data)) != pin
@@ -519,16 +400,16 @@ impl Storage {
         }
         batch.insert(format!("cert/{}", c.height).as_bytes(), c.cert.as_slice());
         let staging = Self {
+            revision: Default::default(),
+            pages: Default::default(),
             db: sled::Config::new()
                 .temporary(true)
                 .open()
                 .map_err(checkpoint_error)?,
-            path: Default::default(),
+            mirror: Default::default(),
+            archive: Default::default(),
         };
-        staging
-            .db
-            .apply_batch(batch.clone())
-            .map_err(checkpoint_error)?;
+        staging.db.apply_batch(batch).map_err(checkpoint_error)?;
         let l = crate::Ledger::new_with_store(vec![], Some(&staging), cfg)?;
         crate::consensus::check_tip(&l, &c.cert)?;
         let r = &l.chain.registry;
@@ -542,10 +423,9 @@ impl Storage {
         {
             return Err(checkpoint_error("invalid checkpoint state"));
         }
-        self.db
-            .apply_batch(batch)
-            .and_then(|_| self.db.flush())
-            .map_err(checkpoint_error)?;
+        let mut imported = sled::Batch::default();
+        imported.insert(format!("cert/{}", c.height).as_bytes(), c.cert);
+        self.commit_pages(&l, imported)?;
         Ok(c.height)
     }
 }

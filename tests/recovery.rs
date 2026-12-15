@@ -185,3 +185,108 @@ async fn partition_requires_three_of_four_and_offline_validator_replays_history(
         peer.stop().await;
     }
 }
+
+fn load_setting(name: &str, default: u64, max: u64) -> u64 {
+    let value = std::env::var(name)
+        .map(|s| s.parse().expect("integer load setting"))
+        .unwrap_or(default);
+    assert!((1..=max).contains(&value), "{name} outside 1..={max}");
+    value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "four loopback validators with independent durable state"]
+async fn signed_transfer_load() {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::Ordering;
+    use your_coin::Witness;
+    let rounds = load_setting("YOURCOIN_LOAD_ROUNDS", 3, 1000);
+    let slot = load_setting("YOURCOIN_LOAD_SLOT_SECS", 12, 20);
+    let keys: Vec<_> = (0..4).map(|_| BlsKeypair::generate().unwrap()).collect();
+    let mut cfg = Config {
+        block_time_secs: slot,
+        ..Default::default()
+    };
+    cfg.initial_balances.truncate(1);
+    cfg.initial_balances
+        .extend(keys.iter().map(|k| (hex::encode(k.public_bytes()), 10000)));
+    cfg.initial_stakes = (1..=4).map(|i| (i, 100)).collect();
+    cfg.validator_vrf_keys = keys
+        .iter()
+        .map(|k| hex::encode(&VrfKeypair::for_validator(k).unwrap().pk))
+        .collect();
+    cfg.validate_genesis().unwrap();
+    cfg.validate().unwrap();
+    let total: u64 = cfg.initial_balances.iter().map(|x| x.1).sum();
+    let dir = tempfile::tempdir().unwrap();
+    let mut nodes = Vec::new();
+    let mut addresses = Vec::new();
+    for i in 0..4 {
+        let db = Storage::open(dir.path().join(i.to_string())).unwrap();
+        let node = Peer::start(i, &cfg, &keys, db.clone(), &addresses).await;
+        addresses.push(node.addr.clone());
+        nodes.push((node, db));
+    }
+    for round in 1..=rounds {
+        let parent = nodes[0].0.ledger.read().unwrap().clone();
+        let txs: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let (from, to) = (i + 1, (i + 1) % 4 + 1);
+                let mut next = parent.clone();
+                let amount = i as u64 + 1;
+                next.pay(from, to, amount, cfg.min_fee).unwrap();
+                let proof =
+                    |l: &Ledger, j| Witness::from_proof(&l.gen_witness(j).unwrap(), j).unwrap();
+                let input = proof(&parent, from).to_bytes().unwrap();
+                let tx = Tx::new(
+                    &parent,
+                    from,
+                    to,
+                    amount,
+                    round - 1,
+                    input,
+                    proof(&next, from),
+                    proof(&next, to),
+                    key,
+                )
+                .unwrap();
+                tx.verify(&parent).unwrap();
+                tx
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        for (node, _) in &nodes {
+            node.queue.lock().unwrap().extend(txs.clone());
+        }
+        let mut expected = None;
+        for (node, db) in &nodes {
+            timeout(Duration::from_secs(slot * 6 + 30), async {
+                while node.ledger.read().unwrap().current_round < round {
+                    assert!(!node.task.is_finished());
+                    sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("load confirmation timeout");
+            let l = node.ledger.read().unwrap();
+            assert_eq!(l.current_round, round);
+            assert_eq!(l.chain.tip, *expected.get_or_insert(l.chain.tip));
+            assert_eq!(l.total_supply(), total);
+            assert_eq!(l.balances.iter().chain(&l.stakes).sum::<u64>(), total);
+            for (i, tx) in txs.iter().enumerate() {
+                assert_eq!(l.nonces[i + 1].load(Ordering::SeqCst), round);
+                let id = hex::encode(Sha256::digest(tx.signature()));
+                assert_eq!(db.receipt(&id).unwrap(), Some(round));
+            }
+        }
+        println!(
+            "round={round} signed=4 confirmed_by=4 elapsed={:?}",
+            start.elapsed()
+        );
+    }
+    for (node, _) in nodes {
+        node.stop().await;
+    }
+}

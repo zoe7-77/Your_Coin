@@ -137,6 +137,10 @@ async fn main() -> Result<()> {
     // 启动交易池（内存简易版）
     let tx_pool = Arc::new(Mutex::new(VecDeque::<Tx>::new()));
 
+    let backup_dir = std::path::Path::new(&config.data_dir).join("backup-v5");
+    if let Err(e) = storage.enable_backup(backup_dir) {
+        error!("automatic backup unavailable: {e}");
+    }
     // 5.1 启动 RPC 服务，提供外部接口
     let rpc_ledger = Arc::clone(&ledger);
     let rpc_pool = Arc::clone(&tx_pool);
@@ -160,7 +164,7 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let backup_dir = std::path::Path::new(&config.data_dir).join("backup");
+
     let history = storage.clone();
     let persist: CommitHook = Box::new(move |next, accepted| {
         let body = bincode::serialize(accepted)
@@ -177,7 +181,6 @@ async fn main() -> Result<()> {
             .append_commitment(&root)
             .and_then(|_| storage.append_txs(&body))
             .and_then(|_| storage.append_cid(&hex::encode(hash)))
-            .and_then(|_| storage.backup_to(&backup_dir))
         {
             error!("local archive failed: {e}");
         }

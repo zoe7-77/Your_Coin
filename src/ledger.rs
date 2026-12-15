@@ -86,7 +86,25 @@ pub struct ChainState {
 pub const SHARD_WIDTH: usize = 1024;
 pub const MAX_ACCOUNTS: usize = SHARD_WIDTH * SHARD_WIDTH;
 
+type BasisCache = LruCache<(usize, usize), (DensePolynomial<Scalar>, Commitment<Bls12_381>)>;
+
+// Cache only successful pairing equations, never transaction authorization.
+// Include every public input to KZG10::check, even when a clone changes domain.
+#[derive(Hash, Eq, PartialEq)]
+struct Opening {
+    g: ark_bls12_381::G1Affine,
+    gamma: ark_bls12_381::G1Affine,
+    h: ark_bls12_381::G2Affine,
+    beta: ark_bls12_381::G2Affine,
+    root: ark_bls12_381::G1Affine,
+    point: Scalar,
+    value: u64,
+    witness: ark_bls12_381::G1Affine,
+    random: Option<Scalar>,
+}
+
 pub struct Ledger {
+    openings: std::sync::Arc<std::sync::Mutex<LruCache<Opening, ()>>>,
     shards: Vec<Commitment<Bls12_381>>,
     pub(crate) owners: Vec<String>,
     pub(crate) genesis_id: [u8; 32],
@@ -98,14 +116,9 @@ pub struct Ledger {
     pub commitment: Commitment<Bls12_381>, // 当前DVC根
     pub poly: DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
 
-    /// Cached lagrange basis polynomials and their commitments
-    lagrange_cache: LruCache<
-        usize,
-        (
-            DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
-            Commitment<Bls12_381>,
-        ),
-    >,
+    // Clones share public basis data only. A preview may have a different
+    // interpolation domain than its parent when a registration grows the tree.
+    lagrange_cache: std::sync::Arc<std::sync::Mutex<BasisCache>>,
 
     pub last_active: Vec<u64>,
     pub recycled: Vec<usize>,
@@ -142,7 +155,8 @@ impl Clone for Ledger {
                 .collect(),
             commitment: self.commitment,
             poly: self.poly.clone(),
-            lagrange_cache: LruCache::new(NonZeroUsize::new(1024).expect("cache size")),
+            openings: self.openings.clone(),
+            lagrange_cache: self.lagrange_cache.clone(),
             total_supply: self.total_supply,
             params: self.params.clone(),
             domain_size: self.domain_size,
@@ -316,7 +330,13 @@ impl Ledger {
         DensePolynomial<<Bls12_381 as Pairing>::ScalarField>,
         Commitment<Bls12_381>,
     )> {
-        if let Some(v) = self.lagrange_cache.get(&idx) {
+        let key = (self.domain_size, idx);
+        if let Some(v) = self
+            .lagrange_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return Ok(v.clone());
         }
         type F = <Bls12_381 as Pairing>::ScalarField;
@@ -331,7 +351,10 @@ impl Ledger {
         let (commitment, _rand) =
             KZG10::<Bls12_381, DensePolynomial<_>>::commit(&ck, &poly, None, Some(&mut OsRng))
                 .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
-        self.lagrange_cache.put(idx, (poly.clone(), commitment));
+        self.lagrange_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(key, (poly.clone(), commitment));
         Ok((poly, commitment))
     }
 
@@ -459,6 +482,7 @@ impl Ledger {
         store: Option<&crate::storage::Storage>,
         cfg: &crate::config::Config,
     ) -> Result<Self> {
+        let _revision = store.map(|s| s.revision()).transpose()?;
         let mut restored = false;
         let balances = if let Some(s) = store {
             if let Some(bs) = s.load_balances()? {
@@ -516,7 +540,7 @@ impl Ledger {
             if restored {
                 store.restore_owners(&mut ledger)?;
             } else {
-                store.save_accounts(&ledger)?;
+                store.initialize(&ledger)?;
             }
             store.restore_metadata(&mut ledger)?;
             ledger.governance = store.load_governance()?;
@@ -596,7 +620,12 @@ impl Ledger {
             nonces,
             commitment,
             poly,
-            lagrange_cache: LruCache::new(NonZeroUsize::new(1024).expect("cache size")),
+            openings: std::sync::Arc::new(std::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(2048).unwrap(),
+            ))),
+            lagrange_cache: std::sync::Arc::new(std::sync::Mutex::new(LruCache::new(
+                NonZeroUsize::new(1024).expect("cache size"),
+            ))),
             total_supply,
             params,
             domain_size: n,
@@ -650,6 +679,27 @@ impl Ledger {
         } else {
             &self.shards[idx / SHARD_WIDTH]
         };
+        let vk = &self.params.kzg_vk;
+        let equation = Opening {
+            g: vk.g,
+            gamma: vk.gamma_g,
+            h: vk.h,
+            beta: vk.beta_h,
+            root: root.0,
+            point,
+            value: balance,
+            witness: proof.w,
+            random: proof.random_v,
+        };
+        if self
+            .openings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&equation)
+            .is_some()
+        {
+            return Ok(true);
+        }
         let res = KZG10::<Bls12_381, DensePolynomial<_>>::check(
             &self.params.kzg_vk,
             root,
@@ -658,6 +708,12 @@ impl Ledger {
             proof,
         )
         .map_err(|e| YourCoinError::Unknown(format!("{:?}", e)))?;
+        if res {
+            self.openings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put(equation, ());
+        }
         Ok(res)
     }
 
@@ -1043,7 +1099,7 @@ impl Ledger {
             .clamp(2, SHARD_WIDTH);
         (self.shards, self.poly, self.commitment) =
             build_tree(&self.balances, self.domain_size, &self.params)?;
-        self.lagrange_cache.clear();
+
         Ok(())
     }
 }
@@ -1069,6 +1125,48 @@ fn shard_value(index: usize, c: &Commitment<Bls12_381>) -> Result<Scalar> {
     Ok(Scalar::from_le_bytes_mod_order(&hash))
 }
 
+// The inverse FFT is linear. Applying it once to the monomial SRS gives
+// commitments to the Lagrange basis, shared by every page. Balances fit
+// in 64 bits, so blst can use shorter scalars than the monomial coefficients.
+struct PageBasis(Vec<blst::min_pk::PublicKey>);
+
+impl PageBasis {
+    fn new(params: &LedgerParams) -> Result<Self> {
+        use ark_ec::AffineRepr;
+        use ark_serialize::CanonicalSerialize;
+        let domain = GeneralEvaluationDomain::<Scalar>::new(SHARD_WIDTH).unwrap();
+        let mut points: Vec<_> = params.kzg_ck.powers_of_g[..SHARD_WIDTH]
+            .iter()
+            .map(|p| p.into_group())
+            .collect();
+        domain.ifft_in_place(&mut points);
+        let keys = ark_bls12_381::G1Projective::normalize_batch(&points)
+            .iter()
+            .map(|point| {
+                let mut bytes = Vec::with_capacity(48);
+                point
+                    .serialize_compressed(&mut bytes)
+                    .map_err(|_| YourCoinError::InvalidCommitment)?;
+                blst::min_pk::PublicKey::from_bytes(&bytes)
+                    .map_err(|_| YourCoinError::InvalidCommitment)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self(keys))
+    }
+
+    fn commit(&self, values: &[u64]) -> Result<Commitment<Bls12_381>> {
+        use ark_serialize::CanonicalDeserialize;
+        use blst::MultiPoint;
+        let scalars: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let point = self.0[..values.len()]
+            .mult(&scalars, 64)
+            .to_public_key()
+            .to_bytes();
+        Commitment::deserialize_compressed(point.as_slice())
+            .map_err(|_| YourCoinError::InvalidCommitment)
+    }
+}
+
 // The second layer commits to ordered, domain-separated hashes of leaf
 // commitments. Zero-filled pages share the identity and need no MSM.
 fn build_tree(values: &[u64], n: usize, params: &LedgerParams) -> Result<BalanceTree> {
@@ -1084,9 +1182,18 @@ fn build_tree(values: &[u64], n: usize, params: &LedgerParams) -> Result<Balance
         balances_to_poly(&page)
     } else {
         let mut evals = vec![Scalar::zero(); n];
+        // Amortize the group FFT only on dense trees.
+        let dense = values
+            .chunks(n)
+            .filter(|page| page.iter().any(|x| *x != 0))
+            .nth(31)
+            .is_some();
+        let basis = dense.then(|| PageBasis::new(params)).transpose()?;
         for (i, chunk) in values.chunks(n).enumerate() {
             let leaf = if chunk.iter().all(|x| *x == 0) {
                 Commitment(Default::default())
+            } else if let Some(basis) = &basis {
+                basis.commit(chunk)?
             } else {
                 let mut page = chunk.to_vec();
                 page.resize(n, 0);

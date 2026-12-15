@@ -98,6 +98,15 @@ archive_listen = "/ip4/127.0.0.1/tcp/0"
     checkpoint = BIN / "checkpoint"
     pin = subprocess.check_output([checkpoint, "export", "config.toml", path],
                                   cwd=folders[0]).decode().strip()
+    # Both databases are offline. Verify the certificate on each export.
+    mirror_cfg = folders[0] / "mirror.toml"
+    mirror_cfg.write_text(cfg.read_text() + '\ndata_dir = "data/backup-v5"\n')
+    mirror_path = work / "mirror.bin"
+    mirror_pin = subprocess.check_output(
+        [checkpoint, "export", mirror_cfg, mirror_path], cwd=folders[0]
+    ).decode().strip()
+    assert mirror_pin == pin
+    assert mirror_path.read_bytes() == path.read_bytes()
     subprocess.check_call([checkpoint, "import", "config.toml", path, pin], cwd=folders[1])
     nodes = []
     try:

@@ -13,6 +13,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "ceremony/transcript.rs"]
+mod transcript;
+
 struct Params(Powers<'static, B>, VerifierKey<B>);
 fn encode(v: &impl CanonicalSerialize) -> Result<Vec<u8>> {
     let mut out = vec![];
@@ -133,8 +136,17 @@ fn verify(before: &[u8], after: &[u8], mut proof: &[u8]) -> Result<()> {
 }
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [op, dir, initial, list] if op == "audit" => {
+            return transcript::run(dir, initial, list, None)
+        }
+        [op, dir, initial, list, n, key] if op == "attest" => {
+            return transcript::run(dir, initial, list, Some((n, key)))
+        }
+        _ => {}
+    }
     let [op, old, new, file] = args.as_slice() else {
-        bail!("ceremony contribute|verify OLD NEW PROOF")
+        bail!("ceremony contribute|verify OLD NEW PROOF | audit DIR INITIAL_HASH ROSTER_HASH | attest DIR INITIAL_HASH ROSTER_HASH STEP KEY")
     };
     let before = read(old)?;
     let (after, proof) = match op.as_str() {
